@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCollection, deleteCollection, replaceCollectionMedia, setCollectionArchived, updateCollection, updateCollectionItemSettings, updateCollectionSharedSettings } from "../src/server/handlers/collections.ts";
-import { createCollectionShareLink } from "../src/server/handlers/sharing.ts";
+import { createCollectionShareLink, createGrant } from "../src/server/handlers/sharing.ts";
 import { AppError } from "../src/server/errors.ts";
 import { MemoryRepository } from "../src/server/memory-repository.ts";
 import type { RequestContext } from "../src/server/context.ts";
@@ -159,6 +159,53 @@ test("collection owner sees safe sharing-management data; a recipient does not r
   assert.equal(JSON.stringify(recipientDetail).includes("sharingManagement"), false);
   assert.equal(JSON.stringify(recipientDetail).includes("granteeId"), false);
   assert.equal(renderToStaticMarkup(CollectionDetailView({ detail: recipientDetail })).includes("People with collection access"), false);
+});
+
+test("paid Pro and active admin-granted complimentary Pro owners get full collection sharing", async () => {
+  for (const accessSource of ["paid", "complimentary"] as const) {
+    const repo = new MemoryRepository();
+    const ownerId = `pro-${accessSource}-owner`;
+    const collectionId = `pro-${accessSource}-collection`;
+    const owner = context(repo, ownerId);
+    repo.setUserRole(ownerId, "user");
+
+    if (accessSource === "paid") {
+      repo.razorpaySubscriptions.set(`subscription-${ownerId}`, {
+        userId: ownerId, planId: "pro", interval: "weekly", status: "active", lastEventAt: 1,
+        currentPeriodEnd: new Date(owner.now.getTime() + 7 * 24 * 60 * 60 * 1000),
+      });
+    } else {
+      repo.setUserRole("verified-admin", "admin");
+      repo.setUserEmailVerified("verified-admin");
+      const granted = await repo.grantComplimentaryAccess({
+        id: `grant-${ownerId}`, userId: ownerId, planId: "pro", adminId: "verified-admin", note: "test fixture", now: owner.now,
+      });
+      assert.equal(granted.status, "created");
+      assert.equal(granted.grant?.status, "ACTIVE");
+      assert.equal(granted.grant?.planId, "pro");
+    }
+
+    await repo.createCollection({ id: collectionId, ownerId, name: "Pro sharing", visibility: "link", archived: false, mediaIds: [], createdAt: owner.now });
+    const detail = await getCollectionDetail(owner, collectionId);
+    assert.equal(detail.sharingManagement?.recipientLimit, 25, `${accessSource} Pro gets the Pro recipient limit`);
+    assert.equal(detail.sharingManagement?.expiringGrants, true);
+    assert.equal(detail.sharingManagement?.delegatedManagement, true);
+
+    await createGrant(owner, {
+      collectionId, granteeId: `recipient-${accessSource}`,
+      capabilities: ["view", "use_in_cycle", "import_copy", "manage"],
+      expiresAt: new Date(owner.now.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+    });
+    const link = await createCollectionShareLink(owner, {
+      collectionId, capabilities: ["view", "import_copy"],
+      expiresAt: new Date(owner.now.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+    });
+    assert.equal(link.collectionId, collectionId);
+
+    const updated = await getCollectionDetail(owner, collectionId);
+    assert.equal(updated.sharingManagement?.grants.length, 1);
+    assert.equal(updated.shareLinks?.length, 1);
+  }
 });
 
 test("Free collection owner sees historical sharing state but no paid sharing creation controls", async () => {
