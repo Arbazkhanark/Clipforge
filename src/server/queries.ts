@@ -92,7 +92,11 @@ export async function getMediaLibrary(ctx: RequestContext, requested: unknown): 
   }), total, page: query.page, pageSize: MEDIA_PAGE_SIZE, pageCount: Math.max(1, Math.ceil(total / MEDIA_PAGE_SIZE)), search: query.search, sort: query.sort, kind: query.kind ?? "all", filtered: query.filtered, templates, collections };
 }
 
-export interface CollectionCard { id: string; name: string; description: string | null; videoCount: number; visibility: CollectionVisibility; archived: boolean; sharedByAnotherUser: boolean; capabilities: Capability[]; createdAt: Date | null; previewMediaId: string | null; }
+export interface CollectionCard {
+  id: string; name: string; description: string | null; videoCount: number; visibility: CollectionVisibility; archived: boolean;
+  sharedByAnotherUser: boolean; capabilities: Capability[]; createdAt: Date | null; previewMediaId: string | null;
+  shareOwnerName?: string | null; sharedAt?: Date; shareExpiresAt?: Date | null;
+}
 
 async function toCollectionCard(ctx: RequestContext, userId: string, collection: VideoCollection): Promise<CollectionCard> {
   const grants = await ctx.repo.getGrants(collection.id);
@@ -118,12 +122,20 @@ function sortCollections(list: VideoCollection[], sort: CollectionSort): VideoCo
   return [...list].sort(sort === "name" ? byName : sort === "oldest" ? byTime : (a, b) => timeOnly(b, a) || idOnly(a, b));
 }
 
-export async function getCollectionsOverview(ctx: RequestContext, requested?: unknown): Promise<{ owned: CollectionCard[]; sharedWithMe: CollectionCard[]; accessRequests: { id: string; collectionId: string; requestedCapabilities: Capability[]; status: "pending" | "approved" | "rejected"; createdAt: Date; decidedAt: Date | null }[]; incomingAccessRequests: { id: string; collectionId: string; collectionName: string; requesterId: string; requestedCapabilities: Capability[]; createdAt: Date }[]; libraryChoices: MediaCard[]; search: string; sort: CollectionSort; filtered: boolean; tab: "mine" | "shared" | "requests" }> {
+export async function getCollectionsOverview(ctx: RequestContext, requested?: unknown): Promise<{ owned: CollectionCard[]; sharedWithMe: CollectionCard[]; accessRequests: { id: string; collectionId: string; requestedCapabilities: Capability[]; status: "pending" | "approved" | "rejected"; createdAt: Date; decidedAt: Date | null }[]; incomingAccessRequests: { id: string; collectionId: string; collectionName: string; requesterId: string; requestedCapabilities: Capability[]; createdAt: Date }[]; libraryChoices: MediaCard[]; search: string; sort: CollectionSort; filtered: boolean; tab: "mine" | "shared" | "requests"; unreadShareNotificationCount: number; newlySharedNotificationCount: number }> {
   const userId = requireUser(ctx);
   const query = readCollectionListQuery(requested);
   const needle = query.search.toLocaleLowerCase();
   const matches = (collection: VideoCollection) => needle.length === 0 || (collection.name ?? "").toLocaleLowerCase().includes(needle);
-  const [owned, shared] = await Promise.all([ctx.repo.listCollectionsForOwner(userId), ctx.repo.listCollectionsSharedWith(userId, ctx.now)]);
+  const tabRaw = typeof requested === "object" && requested !== null && "tab" in requested ? (requested as { tab?: unknown }).tab : undefined;
+  const tab: "mine" | "shared" | "requests" = tabRaw === "shared" || tabRaw === "requests" ? tabRaw : "mine";
+  const [owned, sharedSummaries, unreadBeforeView] = await Promise.all([
+    ctx.repo.listCollectionsForOwner(userId),
+    ctx.repo.listSharedCollectionSummaries(userId, ctx.now),
+    ctx.repo.countUnreadCollectionShareNotifications(userId),
+  ]);
+  const newlySharedNotificationCount = tab === "shared" ? await ctx.repo.markCollectionShareNotificationsRead(userId, ctx.now) : 0;
+  const shared = sharedSummaries.map((summary) => summary.collection);
   const [accessRequests, incomingByCollection] = await Promise.all([
     ctx.repo.listCollectionAccessRequestsForRequester(userId),
     Promise.all(owned.map(async (collection) => ({ collection, requests: await ctx.repo.listPendingCollectionAccessRequests(collection.id, userId) }))),
@@ -133,17 +145,27 @@ export async function getCollectionsOverview(ctx: RequestContext, requested?: un
   const previews = await ctx.repo.getMediaByIds([...new Set(visibleCollections.map((collection) => collection.mediaIds[0]).filter((id): id is string => Boolean(id)))]);
   const previewByCollection = new Map(visibleCollections.map((collection) => [collection.id, previews.find((media) => media.id === collection.mediaIds[0] && media.kind === "video" && media.hasThumbnail)?.id ?? null]));
   const libraryChoices = (await ctx.repo.listMediaForOwner(userId, { limit: 200, offset: 0, sort: "name" })).items.map(toMediaCard);
-  const tabRaw = typeof requested === "object" && requested !== null && "tab" in requested ? (requested as { tab?: unknown }).tab : undefined;
-  const tab: "mine" | "shared" | "requests" = tabRaw === "shared" || tabRaw === "requests" ? tabRaw : "mine";
   return {
     owned: await Promise.all(sortCollections(owned.filter(matches), query.sort).map(async (c) => ({ ...(await toCollectionCard(ctx, userId, c)), previewMediaId: previewByCollection.get(c.id) ?? null }))),
-    sharedWithMe: await Promise.all(sortCollections(shared.filter(matches), query.sort).map(async (c) => ({ ...(await toCollectionCard(ctx, userId, c)), previewMediaId: previewByCollection.get(c.id) ?? null }))),
+    sharedWithMe: await Promise.all(sortCollections(shared.filter(matches), query.sort).map(async (c) => {
+      const summary = sharedSummaries.find((candidate) => candidate.collection.id === c.id)!;
+      return {
+        ...(await toCollectionCard(ctx, userId, c)),
+        previewMediaId: previewByCollection.get(c.id) ?? null,
+        capabilities: [...summary.capabilities],
+        shareOwnerName: summary.ownerName,
+        sharedAt: summary.sharedAt,
+        shareExpiresAt: summary.expiresAt,
+      };
+    })),
     accessRequests: accessRequests.map((request) => ({ id: request.id, collectionId: request.collectionId, requestedCapabilities: request.requestedCapabilities, status: request.status, createdAt: request.createdAt, decidedAt: request.decidedAt })),
     incomingAccessRequests, libraryChoices, search: query.search, sort: query.sort, filtered: query.filtered, tab,
+    unreadShareNotificationCount: tab === "shared" ? 0 : unreadBeforeView,
+    newlySharedNotificationCount,
   };
 }
 
-export interface CollectionDetail { collection: CollectionCard; videos: MediaCard[]; memberIds: string[]; itemSettings: { mediaAssetId: string; captionText: string; coverMediaId: string | null; version: number }[]; settingsVersion: number; captionMode: "individual" | "shared"; sharedCaptionText: string; coverMode: "individual" | "shared"; sharedCoverMediaId: string | null; coverChoices: MediaCard[]; permissions: { canUseInCycle: boolean; canImport: boolean; canRequestImport?: boolean; canDownload: boolean; canManage?: boolean; isOwner: boolean }; uploadInfo?: UploadInfo; importJobs?: { id: string; sourceMediaId: string; resultMediaAssetId: string; status: import("./repository.ts").MediaImportStatus; failureReason: string | null; createdAt: Date; updatedAt: Date }[]; pendingAccessRequests?: { id: string; requesterId: string; requestedCapabilities: Capability[]; createdAt: Date }[]; shareLinks?: import("./repository.ts").CollectionShareLinkSummary[]; sharingManagement?: { grants: { granteeId: string; capabilities: Capability[]; status: "active" | "revoked"; expiresAt: Date | null; grantedById: string | null }[]; activeRecipients: number; recipientLimit: number; expiringGrants: boolean; delegatedManagement: boolean }; /** Your own cycles that can still receive videos (for the "add to cycle" form). */ cycleChoices: { id: string; name: string }[]; /** The owner's own files, used to choose collection membership. Empty for everyone else. */ libraryChoices: MediaCard[]; libraryTruncated?: boolean; videoSearch?: string; videoSort?: MediaListQuery["sort"]; videoFiltered?: boolean; }
+export interface CollectionDetail { collection: CollectionCard; videos: MediaCard[]; memberIds: string[]; itemSettings: { mediaAssetId: string; captionText: string; coverMediaId: string | null; version: number }[]; settingsVersion: number; captionMode: "individual" | "shared"; sharedCaptionText: string; coverMode: "individual" | "shared"; sharedCoverMediaId: string | null; coverChoices: MediaCard[]; permissions: { canUseInCycle: boolean; canImport: boolean; canRequestImport?: boolean; canDownload: boolean; canManage?: boolean; isOwner: boolean }; uploadInfo?: UploadInfo; importJobs?: { id: string; sourceMediaId: string; resultMediaAssetId: string; status: import("./repository.ts").MediaImportStatus; failureReason: string | null; createdAt: Date; updatedAt: Date }[]; pendingAccessRequests?: { id: string; requesterId: string; requestedCapabilities: Capability[]; createdAt: Date }[]; shareLinks?: import("./repository.ts").CollectionShareLinkSummary[]; sharingManagement?: { grants: { granteeId: string; capabilities: Capability[]; status: "active" | "revoked"; expiresAt: Date | null; grantedById: string | null }[]; activeRecipients: number; recipientLimit: number; expiringGrants: boolean; delegatedManagement: boolean }; recipientSearch?: string; recipientCandidates?: import("./repository.ts").ShareRecipientCandidate[]; /** Your own cycles that can still receive videos (for the "add to cycle" form). */ cycleChoices: { id: string; name: string }[]; /** The owner's own files, used to choose collection membership. Empty for everyone else. */ libraryChoices: MediaCard[]; libraryTruncated?: boolean; videoSearch?: string; videoSort?: MediaListQuery["sort"]; videoFiltered?: boolean; }
 
 const COLLECTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -192,6 +214,8 @@ export async function getCollectionDetail(ctx: RequestContext, collectionId: str
   const capabilities = getCollectionCapabilities(userId, collection, grants, ctx.now);
   if (!capabilities.has("view")) throw notFound("Collection");
   let sharingManagement: CollectionDetail["sharingManagement"];
+  let recipientSearch: string | undefined;
+  let recipientCandidates: CollectionDetail["recipientCandidates"];
   let pendingAccessRequests: CollectionDetail["pendingAccessRequests"];
   let shareLinks: CollectionDetail["shareLinks"];
   if (collection.ownerId === userId) {
@@ -204,6 +228,13 @@ export async function getCollectionDetail(ctx: RequestContext, collectionId: str
       delegatedManagement: ownerPlan.sharing.delegatedManagement,
     };
     await emitCollectionSharingDiagnostic(ctx, collection.ownerId, userId, ownerPlan.id, sharingManagement.recipientLimit);
+    const requestedSearch = typeof requested === "object" && requested !== null && "recipientSearch" in requested
+      ? (requested as { recipientSearch?: unknown }).recipientSearch
+      : undefined;
+    if (typeof requestedSearch === "string") {
+      recipientSearch = requestedSearch.trim().slice(0, 64);
+      recipientCandidates = await ctx.repo.searchCollectionGrantRecipients({ collectionId: collection.id, actorId: userId, query: recipientSearch, now: ctx.now });
+    }
     pendingAccessRequests = (await ctx.repo.listPendingCollectionAccessRequests(collection.id, userId)).map((request) => ({ id: request.id, requesterId: request.requesterId, requestedCapabilities: request.requestedCapabilities, createdAt: request.createdAt }));
     shareLinks = await ctx.repo.listCollectionShareLinksForOwner(collection.id, userId);
   }
@@ -277,6 +308,7 @@ export async function getCollectionDetail(ctx: RequestContext, collectionId: str
     videoSearch: videoQuery.search, videoSort: videoQuery.sort, videoFiltered: videoQuery.filtered,
     permissions: { canUseInCycle: capabilities.has("use_in_cycle"), canImport: capabilities.has("import_copy"), canDownload: capabilities.has("download"), canManage: capabilities.has("manage"), isOwner: collection.ownerId === userId },
     ...(sharingManagement ? { sharingManagement } : {}),
+    ...(recipientSearch !== undefined ? { recipientSearch, recipientCandidates: recipientCandidates ?? [] } : {}),
     ...(pendingAccessRequests ? { pendingAccessRequests } : {}),
     ...(shareLinks ? { shareLinks } : {}),
     ...(collection.ownerId !== userId ? { importJobs, permissions: { canUseInCycle: capabilities.has("use_in_cycle"), canImport: capabilities.has("import_copy"), canRequestImport: directImport, canDownload: capabilities.has("download"), canManage: capabilities.has("manage"), isOwner: false } } : {}),

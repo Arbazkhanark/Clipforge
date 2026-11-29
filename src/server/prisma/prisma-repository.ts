@@ -27,13 +27,12 @@ import { evaluateInstagramEligibility } from "../../lib/integrations/instagram-e
 import { accessPeriodEnd } from "../../lib/billing/access-period.ts";
 import { resolveDeferredAccessState, resolveEffectiveEntitlement } from "../../lib/billing/entitlement-resolver.ts";
 import { getSharingActorRole, planGrantCreation, planGrantRevocation } from "../../lib/domain/sharing-management.ts";
-import { normaliseEmail } from "../auth/auth-service.ts";
 import { mediaKeyFor, stagingKeyFor } from "../storage/media-storage.ts";
 import { canAddVideoToCycle, canCreateAccessRequest, canImportVideo, decideAccessRequest, getCollectionCapabilities, validateShareLinkSettings } from "../../lib/domain/sharing-permissions.ts";
 import { calculateDiscountAmounts, normalizePromotionCode, promotionRedemptionTransitionAllowed, samePromotionDefinition, validDiscountSnapshot, validPromotionEventMetadata, validPromotionRecord } from "../../lib/domain/promotions.ts";
 import type { CreatePromotionRedemptionInput, CreatePromotionalAccessGrantInput, PromotionLifecycleEventInput, PromotionLifecycleEventRecord, PromotionRecord, PromotionRedemptionRecord, PromotionalAccessGrantRecord, RedeemFreeAccessCouponInput, RedeemFreeAccessCouponResult, ReserveDiscountedManualPaymentIntentInput, ReserveDiscountedManualPaymentIntentResult, UpdateDraftPromotionResult, TransitionCouponStatusResult } from "../repository.ts";
 import type { ComplimentaryAccessAction, ComplimentaryAccessEventRecord, ComplimentaryAccessGrantRecord, ComplimentaryAccessState, ComplimentaryAccessTransitionResult } from "../repository.ts";
-import type { CollectionGrantMutationResult, CollectionShareLinkRecord, CollectionShareLinkSummary, CreateCollectionGrantInput, CreateCollectionShareLinkInput, MediaImportClaim, MediaImportFinalizationInput, MediaImportJobRecord, MediaImportRequestInput, MediaImportVerificationInput, RevokeCollectionGrantInput, UpdateCollectionShareLinkInput } from "../repository.ts";
+import type { CollectionGrantMutationResult, CollectionShareLinkRecord, CollectionShareLinkSummary, CreateCollectionGrantInput, CreateCollectionShareLinkInput, MediaImportClaim, MediaImportFinalizationInput, MediaImportJobRecord, MediaImportRequestInput, MediaImportVerificationInput, RevokeCollectionGrantInput, SharedCollectionSummary, ShareRecipientCandidate, UpdateCollectionShareLinkInput } from "../repository.ts";
 import type { EditedMediaReplacementRecord, EditedReplacementClaim, EditedReplacementCommitInput, EditedReplacementCommitResult, EditedReplacementFinalizeResult, EditedReplacementRequest, EditedReplacementMembership, MediaVerificationClaim, MediaVerificationJobRecord } from "../repository.ts";
 import { mediaVerificationStateFromJob } from "../media-verification-state.ts";
 
@@ -2275,6 +2274,54 @@ export class PrismaRepository implements Repository {
     const rows = (await this.db.videoCollection.findMany({ where: { id: { in: ids } } })).filter((r) => r["ownerId"] !== userId);
     return this.collectionsFromRows(rows);
   }
+  async listSharedCollectionSummaries(userId: string, now: Date): Promise<SharedCollectionSummary[]> {
+    const grants = await this.db.collectionPermission.findMany({
+      where: { granteeId: userId, status: "active", capabilities: { has: "view" }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+      select: { collectionId: true, capabilities: true, expiresAt: true, createdAt: true },
+    });
+    if (grants.length === 0) return [];
+    const collectionIds = [...new Set(grants.map((grant) => String(grant["collectionId"])))];
+    const rows = (await this.db.videoCollection.findMany({ where: { id: { in: collectionIds } } })).filter((row) => row["ownerId"] !== userId);
+    const collections = await this.collectionsFromRows(rows);
+    const collectionById = new Map(collections.map((collection) => [collection.id, collection]));
+    const ownerIds = [...new Set(rows.map((row) => String(row["ownerId"])))];
+    const owners = ownerIds.length === 0 ? [] : await this.db.user.findMany({ where: { id: { in: ownerIds } }, select: { id: true, name: true } });
+    const ownerNameById = new Map(owners.map((owner) => [String(owner["id"]), typeof owner["name"] === "string" ? owner["name"] : null]));
+    return grants.flatMap((grant) => {
+      const collection = collectionById.get(String(grant["collectionId"]));
+      if (!collection) return [];
+      return [{ collection, ownerName: ownerNameById.get(collection.ownerId) ?? null,
+        sharedAt: grant["createdAt"] instanceof Date ? grant["createdAt"] : now,
+        expiresAt: grant["expiresAt"] instanceof Date ? grant["expiresAt"] : null,
+        capabilities: Array.isArray(grant["capabilities"]) ? grant["capabilities"] as Capability[] : [],
+      }];
+    }).sort((a, b) => b.sharedAt.getTime() - a.sharedAt.getTime() || a.collection.id.localeCompare(b.collection.id));
+  }
+  async searchCollectionGrantRecipients(input: { collectionId: string; actorId: string; query: string; now: Date }): Promise<ShareRecipientCandidate[]> {
+    const collectionRow = await this.db.videoCollection.findUnique({ where: { id: input.collectionId } });
+    if (!collectionRow) return [];
+    const collection = rowToCollection(collectionRow, []);
+    const grants = (await this.db.collectionPermission.findMany({ where: { collectionId: input.collectionId } })).map(rowToGrant);
+    let planId: PlanId;
+    try { planId = await this.getPlanIdForUser(collection.ownerId, input.now); }
+    catch { return []; }
+    const policy = getPlan(planId).sharing;
+    if (policy.maxRecipientsPerCollection <= 0 || getSharingActorRole(input.actorId, collection, grants, policy, input.now) === "none") return [];
+    const query = input.query.trim().slice(0, 64);
+    if (query.length < 2) return [];
+    const rows = await this.db.user.findMany({
+      where: { id: { not: input.actorId }, OR: [{ name: { contains: query, mode: "insensitive" } }, { id: { contains: query, mode: "insensitive" } }] },
+      select: { id: true, name: true }, orderBy: [{ name: "asc" }, { id: "asc" }], take: 20,
+    });
+    return rows.map((row) => ({ id: String(row["id"]), name: typeof row["name"] === "string" ? row["name"] : null }));
+  }
+  async countUnreadCollectionShareNotifications(userId: string): Promise<number> {
+    return this.db.notification.count({ where: { userId, type: "collection_shared", readAt: null } });
+  }
+  async markCollectionShareNotificationsRead(userId: string, now: Date): Promise<number> {
+    const result = await this.db.notification.updateMany({ where: { userId, type: "collection_shared", readAt: null }, data: { readAt: now } });
+    return result.count;
+  }
   async listCollectionsContainingMedia(mediaId: string): Promise<VideoCollection[]> {
     const links = await this.db.collectionItem.findMany({ where: { mediaAssetId: mediaId } });
     const ids = [...new Set(links.map((l) => l["collectionId"] as string))];
@@ -2446,6 +2493,7 @@ export class PrismaRepository implements Repository {
         await tx.collectionPermission.upsert({ where: { collectionId_granteeId: { collectionId: collection.id, granteeId: current.requesterId } }, create: data, update: { capabilities: data["capabilities"], status: "active", expiresAt: data["expiresAt"], grantedById: data["grantedById"], revokedAt: null } });
       }
       await tx.auditLog.create({ data: { actorId: input.ownerId, action: `sharing.access_request_${input.decision}`, entityType: "CollectionAccessRequest", entityId: current.id, metadata: { collectionId: collection.id, requesterId: current.requesterId, ...(newGrant ? { grantedCapabilities: newGrant.capabilities } : {}) } } });
+      if (newGrant) await tx.notification.create({ data: { userId: current.requesterId, type: "collection_shared", payload: { collectionId: collection.id }, dedupeKey: "collection-shared:" + randomUUID() } });
       return { status: "applied" as const, request: { ...current, ...nowRequest }, grant: newGrant };
     });
   }
@@ -2470,28 +2518,19 @@ export class PrismaRepository implements Repository {
         let ownerPlanId: PlanId;
         try { ownerPlanId = await this.effectivePlanIdInTransaction(tx, ownerId, input.now, true); }
         catch (error) { if (!isPromotionSchemaUnavailable(error)) throw error; ownerPlanId = await this.effectivePlanIdInTransaction(tx, ownerId, input.now, false); }
-        const policy = getPlan(ownerPlanId).sharing;
-        let granteeId: string;
-        if (input.recipientEmail !== undefined) {
-          if (getSharingActorRole(input.actorId, collection, grants, policy, input.now) === "none") return { status: "forbidden" as const, reason: "You are not allowed to manage sharing for this collection." };
-          const recipient = await tx.user.findUnique({ where: { email: normaliseEmail(input.recipientEmail) }, select: { id: true } });
-          if (!recipient) return { status: "recipient_not_found" as const };
-          granteeId = String(recipient["id"]);
-        } else {
-          granteeId = input.granteeId;
-        }
-        const decision = planGrantCreation({ actorId: input.actorId, granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy, now: input.now });
+        const decision = planGrantCreation({ actorId: input.actorId, granteeId: input.granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy: getPlan(ownerPlanId).sharing, now: input.now });
         if (!decision.ok) return { status: decision.code === "plan_limit" ? "plan_limit" as const : decision.code === "invalid" ? "invalid" as const : "forbidden" as const, reason: decision.reason };
-        const old = grants.find((grant) => grant.granteeId === granteeId);
+        const old = grants.find((grant) => grant.granteeId === input.granteeId);
         const sameCapabilities = old && old.capabilities.length === decision.grant.capabilities.length && [...old.capabilities].sort().every((value, index) => value === [...decision.grant.capabilities].sort()[index]);
         if (old?.status === "active" && old.grantedById === decision.grant.grantedById && old.expiresAt?.getTime() === decision.grant.expiresAt?.getTime() && sameCapabilities) return { status: "existing" as const, grant: old };
         const data = grantToRow(decision.grant);
         const saved = await tx.collectionPermission.upsert({
-          where: { collectionId_granteeId: { collectionId: input.collectionId, granteeId } },
+          where: { collectionId_granteeId: { collectionId: input.collectionId, granteeId: input.granteeId } },
           create: data,
           update: { capabilities: data["capabilities"], status: "active", expiresAt: data["expiresAt"], grantedById: data["grantedById"], revokedAt: null },
         });
         await tx.auditLog.create({ data: { actorId: input.actorId, action: "sharing.grant_created", entityType: "VideoCollection", entityId: input.collectionId, metadata: { granteeId: input.granteeId, capabilities: decision.grant.capabilities, expiresAt: input.expiresAt?.toISOString() ?? null } } });
+        await tx.notification.create({ data: { userId: input.granteeId, type: "collection_shared", payload: { collectionId: input.collectionId }, dedupeKey: `collection-shared:${randomUUID()}` } });
         return { status: "applied" as const, grant: rowToGrant(saved) };
       });
     } catch (error) { if (isUniqueViolation(error)) return { status: "conflict" }; throw error; }

@@ -13,6 +13,8 @@ const MB = 1024 * 1024;
 export function seedDemoData(repo: MemoryRepository, now: Date): void {
   repo.plans.set(DEMO_USER_ID, "creator");
   repo.plans.set(DEMO_OTHER_USER_ID, "pro");
+  repo.registerSyntheticUser(DEMO_USER_ID, "Sample ClipForge user");
+  repo.registerSyntheticUser(DEMO_OTHER_USER_ID, "Sample collaborator");
 
   const day = 86_400_000;
   const makeMedia = (id: string, ownerId: string, title: string, sizeMb: number, daysAgo: number, seconds: number): MediaAsset =>

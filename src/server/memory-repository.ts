@@ -17,12 +17,11 @@ import { accessPeriodEnd } from "../lib/billing/access-period.ts";
 import { resolveDeferredAccessState, resolveEffectiveEntitlement } from "../lib/billing/entitlement-resolver.ts";
 import { parseEditingSettings } from "../lib/domain/editing-settings.ts";
 import { getSharingActorRole, planGrantCreation, planGrantRevocation } from "../lib/domain/sharing-management.ts";
-import { normaliseEmail } from "./auth/auth-service.ts";
 import { canAddVideoToCycle, canCreateAccessRequest, canImportVideo, decideAccessRequest, getCollectionCapabilities, validateShareLinkSettings } from "../lib/domain/sharing-permissions.ts";
 import { mediaKeyFor, stagingKeyFor } from "./storage/media-storage.ts";
 import { calculateDiscountAmounts, normalizePromotionCode, promotionRedemptionTransitionAllowed, samePromotionDefinition, validDiscountSnapshot, validPromotionEventMetadata, validPromotionRecord } from "../lib/domain/promotions.ts";
 import type { ComplimentaryAccessAction, ComplimentaryAccessEventRecord, ComplimentaryAccessGrantRecord, ComplimentaryAccessState, ComplimentaryAccessTransitionResult, CreatePromotionRedemptionInput, CreatePromotionalAccessGrantInput, PromotionLifecycleEventInput, PromotionLifecycleEventRecord, PromotionRecord, PromotionRedemptionRecord, PromotionalAccessGrantRecord, RedeemFreeAccessCouponInput, RedeemFreeAccessCouponResult, ReserveDiscountedManualPaymentIntentInput, ReserveDiscountedManualPaymentIntentResult } from "./repository.ts";
-import type { CollectionAccessRequestRecord, CollectionGrantMutationResult, CollectionShareLinkRecord, CollectionShareLinkSummary, CreateCollectionAccessRequestInput, CreateCollectionGrantInput, CreateCollectionShareLinkInput, DecideCollectionAccessRequestInput, MediaImportClaim, MediaImportFinalizationInput, MediaImportJobRecord, MediaImportRequestInput, MediaImportVerificationInput, RevokeCollectionGrantInput, UpdateCollectionShareLinkInput } from "./repository.ts";
+import type { CollectionAccessRequestRecord, CollectionGrantMutationResult, CollectionShareLinkRecord, CollectionShareLinkSummary, CreateCollectionAccessRequestInput, CreateCollectionGrantInput, CreateCollectionShareLinkInput, DecideCollectionAccessRequestInput, MediaImportClaim, MediaImportFinalizationInput, MediaImportJobRecord, MediaImportRequestInput, MediaImportVerificationInput, RevokeCollectionGrantInput, SharedCollectionSummary, ShareRecipientCandidate, UpdateCollectionShareLinkInput } from "./repository.ts";
 import type { MediaVerificationClaim, MediaVerificationJobRecord } from "./repository.ts";
 import { mediaVerificationStateFromJob } from "./media-verification-state.ts";
 
@@ -50,7 +49,9 @@ export class MemoryRepository implements Repository {
   complimentaryAccessGrants = new Map<string, ComplimentaryAccessGrantRecord>();
   complimentaryAccessEvents = new Map<string, ComplimentaryAccessEventRecord>();
   userRoles = new Map<string, "user" | "admin">();
-  syntheticUsersByEmail = new Map<string, { id: string; email: string }>();
+  syntheticUsersById = new Map<string, { id: string; name: string | null }>();
+  private grantCreatedAt = new Map<string, Date>();
+  collectionShareNotifications = new Map<string, { userId: string; collectionId: string; createdAt: Date; readAt: Date | null }>();
   verifiedUsers = new Set<string>();
   private promotionSequence = 0n;
   private promotionLocks = new Map<string, Promise<void>>();
@@ -103,8 +104,9 @@ export class MemoryRepository implements Repository {
 
   /** Test/demo seed helper; production authorization still reads the persisted user role. */
   setUserRole(userId: string, role: "user" | "admin"): void { this.userRoles.set(userId, role); }
-  registerSyntheticUser(userId: string, email: string): void { this.syntheticUsersByEmail.set(normaliseEmail(email), { id: userId, email: normaliseEmail(email) }); this.userRoles.set(userId, "user"); }
+  registerSyntheticUser(userId: string, name: string | null): void { this.syntheticUsersById.set(userId, { id: userId, name }); this.userRoles.set(userId, "user"); }
   setUserEmailVerified(userId: string, verified = true): void { if (verified) this.verifiedUsers.add(userId); else this.verifiedUsers.delete(userId); }
+  private grantKey(collectionId: string, granteeId: string): string { return JSON.stringify([collectionId, granteeId]); }
   private async withPromotionLock<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = this.promotionLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -1599,6 +1601,36 @@ export class MemoryRepository implements Repository {
     const validIds = new Set(this.grants.filter((g) => g.granteeId === userId && g.status === "active" && (g.expiresAt === null || g.expiresAt > now)).map((g) => g.collectionId));
     return [...this.collections.values()].filter((c) => validIds.has(c.id) && c.ownerId !== userId).map(clone);
   }
+  async listSharedCollectionSummaries(userId: string, now: Date): Promise<SharedCollectionSummary[]> {
+    await tick();
+    return this.grants.filter((grant) => grant.granteeId === userId && grant.status === "active" && grant.capabilities.includes("view") && (grant.expiresAt === null || grant.expiresAt > now))
+      .flatMap((grant) => {
+        const collection = this.collections.get(grant.collectionId);
+        if (!collection || collection.ownerId === userId) return [];
+        return [{ collection: clone(collection), ownerName: this.syntheticUsersById.get(collection.ownerId)?.name ?? null,
+          sharedAt: this.grantCreatedAt.get(this.grantKey(grant.collectionId, grant.granteeId)) ?? new Date(0),
+          expiresAt: grant.expiresAt, capabilities: [...grant.capabilities] }];
+      }).sort((left, right) => right.sharedAt.getTime() - left.sharedAt.getTime() || left.collection.id.localeCompare(right.collection.id));
+  }
+  async searchCollectionGrantRecipients(input: { collectionId: string; actorId: string; query: string; now: Date }): Promise<ShareRecipientCandidate[]> {
+    await tick();
+    const collection = this.collections.get(input.collectionId);
+    if (!collection) return [];
+    const grants = this.grants.filter((grant) => grant.collectionId === input.collectionId);
+    const policy = getPlan(this.resolvePlanIdForUser(collection.ownerId, input.now)).sharing;
+    const query = input.query.trim().slice(0, 64).toLocaleLowerCase();
+    if (query.length < 2 || policy.maxRecipientsPerCollection <= 0 || getSharingActorRole(input.actorId, collection, grants, policy, input.now) === "none") return [];
+    return [...this.syntheticUsersById.values()].filter((user) => user.id !== input.actorId && (`${user.name ?? ""} ${user.id}`).toLocaleLowerCase().includes(query))
+      .sort((left, right) => (left.name ?? "").localeCompare(right.name ?? "") || left.id.localeCompare(right.id)).slice(0, 20).map(({ id, name }) => ({ id, name }));
+  }
+  async countUnreadCollectionShareNotifications(userId: string): Promise<number> {
+    await tick(); return [...this.collectionShareNotifications.values()].filter((item) => item.userId === userId && item.readAt === null).length;
+  }
+  async markCollectionShareNotificationsRead(userId: string, now: Date): Promise<number> {
+    await tick(); let count = 0;
+    for (const [id, item] of this.collectionShareNotifications) if (item.userId === userId && item.readAt === null) { this.collectionShareNotifications.set(id, { ...item, readAt: now }); count += 1; }
+    return count;
+  }
   async listCyclesForOwner(userId: string): Promise<CycleRecord[]> { await tick(); return [...this.cycles.values()].filter((c) => c.ownerId === userId && c.deletedAt == null).map(clone); }
   async getStorageUsedBytes(userId: string): Promise<number> {
     await tick();
@@ -1886,16 +1918,26 @@ export class MemoryRepository implements Repository {
       const updated: CollectionAccessRequestRecord = { ...current, status: input.decision, decidedById: input.ownerId, decidedAt: new Date(input.now) };
       const auditRow: AuditEntry = { actorId: input.ownerId, action: `sharing.access_request_${input.decision}`, entityType: "CollectionAccessRequest", entityId: current.id, metadata: { collectionId: collection.id, requesterId: current.requesterId, ...(newGrant ? { grantedCapabilities: newGrant.capabilities } : {}) } };
       let auditInserted = false;
+      const grantKey = this.grantKey(collection.id, current.requesterId);
+      const previousCreatedAt = this.grantCreatedAt.get(grantKey);
+      let notificationId: string | null = null;
       try {
         this.collectionAccessRequests.set(current.id, clone(updated));
         if (newGrant) { if (previousGrantIndex >= 0) this.grants[previousGrantIndex] = clone(newGrant); else this.grants.push(clone(newGrant)); }
         if (this.beforeSharingAuditInsert && !this.beforeSharingAuditInsert(clone(auditRow))) throw new Error("Sharing audit insert failed.");
         this.audit.push(clone(auditRow)); auditInserted = true;
+        if (newGrant) {
+          this.grantCreatedAt.set(grantKey, input.now);
+          notificationId = "collection-shared:" + randomUUID();
+          this.collectionShareNotifications.set(notificationId, { userId: current.requesterId, collectionId: collection.id, createdAt: input.now, readAt: null });
+        }
       } catch (error) {
         this.collectionAccessRequests.set(current.id, clone(current));
         if (previousGrant) this.grants[previousGrantIndex] = previousGrant;
         else if (newGrant) { const index = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === current.requesterId); if (index >= 0) this.grants.splice(index, 1); }
         if (auditInserted) { const index = this.audit.indexOf(auditRow); if (index >= 0) this.audit.splice(index, 1); }
+        if (previousCreatedAt) this.grantCreatedAt.set(grantKey, previousCreatedAt); else this.grantCreatedAt.delete(grantKey);
+        if (notificationId) this.collectionShareNotifications.delete(notificationId);
         throw error;
       }
       return { status: "applied" as const, request: clone(updated), grant: newGrant ? clone(newGrant) : null };
@@ -1914,15 +1956,7 @@ export class MemoryRepository implements Repository {
       const grants = this.grants.filter((grant) => grant.collectionId === collection.id);
       if (!getCollectionCapabilities(input.actorId, collection, grants, input.now).has("view")) return { status: "not_found" };
       const policy = getPlan(this.resolvePlanIdForUser(collection.ownerId, input.now)).sharing;
-      let granteeId: string;
-      if (input.recipientEmail !== undefined) {
-        if (getSharingActorRole(input.actorId, collection, grants, policy, input.now) === "none") return { status: "forbidden", reason: "You are not allowed to manage sharing for this collection." };
-        const recipient = this.syntheticUsersByEmail.get(normaliseEmail(input.recipientEmail));
-        if (!recipient) return { status: "recipient_not_found" };
-        granteeId = recipient.id;
-      } else {
-        granteeId = input.granteeId;
-      }
+      const granteeId = input.granteeId;
       const decision = planGrantCreation({ actorId: input.actorId, granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy, now: input.now });
       if (!decision.ok) return { status: decision.code === "plan_limit" ? "plan_limit" : decision.code === "invalid" ? "invalid" : "forbidden", reason: decision.reason };
       const index = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === granteeId);
@@ -1932,16 +1966,24 @@ export class MemoryRepository implements Repository {
       const entry: AuditEntry = { actorId: input.actorId, action: "sharing.grant_created", entityType: "VideoCollection", entityId: collection.id, metadata: { granteeId, capabilities: decision.grant.capabilities, expiresAt: input.expiresAt?.toISOString() ?? null } };
       const auditRow = clone(entry);
       let auditInserted = false;
+      const grantKey = this.grantKey(collection.id, granteeId);
+      const previousCreatedAt = this.grantCreatedAt.get(grantKey);
+      let notificationId: string | null = null;
       try {
         if (index >= 0) this.grants[index] = clone(decision.grant); else this.grants.push(clone(decision.grant));
         if (this.beforeSharingAuditInsert && !this.beforeSharingAuditInsert(clone(entry))) throw new Error("Sharing audit insert failed.");
         this.audit.push(auditRow);
         auditInserted = true;
+        this.grantCreatedAt.set(grantKey, input.now);
+        notificationId = "collection-shared:" + randomUUID();
+        this.collectionShareNotifications.set(notificationId, { userId: granteeId, collectionId: collection.id, createdAt: input.now, readAt: null });
         return { status: "applied", grant: clone(decision.grant) };
       } catch (error) {
         if (oldGrant) this.grants[index] = oldGrant;
         else { const inserted = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === granteeId); if (inserted >= 0) this.grants.splice(inserted, 1); }
         if (auditInserted) { const auditIndex = this.audit.indexOf(auditRow); if (auditIndex >= 0) this.audit.splice(auditIndex, 1); }
+        if (previousCreatedAt) this.grantCreatedAt.set(grantKey, previousCreatedAt); else this.grantCreatedAt.delete(grantKey);
+        if (notificationId) this.collectionShareNotifications.delete(notificationId);
         throw error;
       }
     }));
@@ -1983,6 +2025,8 @@ export class MemoryRepository implements Repository {
     await tick();
     const index = this.grants.findIndex((g) => g.collectionId === grant.collectionId && g.granteeId === grant.granteeId);
     if (index === -1) this.grants.push(clone(grant)); else this.grants[index] = clone(grant); // unique (collection, grantee)
+    const key = this.grantKey(grant.collectionId, grant.granteeId);
+    if (!this.grantCreatedAt.has(key)) this.grantCreatedAt.set(key, new Date(0));
   }
 
   async getSocialAccount(accountId: string): Promise<SocialAccountRecord | null> { await tick(); const a = this.socialAccounts.get(accountId); return a ? clone(a) : null; }

@@ -4,9 +4,6 @@ import { generateShareToken } from "../../lib/domain/sharing-permissions.ts";
 import { requireUser, type RequestContext } from "../context.ts";
 import { AppError, conflict, forbidden, notFound, planLimit, validationFailed } from "../errors.ts";
 import { Problems, readEnumList, readId, readObject, readOptionalDate } from "../validation.ts";
-import { normaliseEmail } from "../auth/auth-service.ts";
-
-const EMAIL_PATTERN = /^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/;
 
 function throwGrantMutationError(result: { status: string; reason?: string }): never {
   if (result.status === "not_found") throw notFound("Collection or access grant");
@@ -70,25 +67,14 @@ export async function createGrant(ctx: RequestContext, rawInput: unknown): Promi
   const problems = new Problems();
   const input = readObject(rawInput, problems);
   const collectionId = readId(input, "collectionId", problems);
-  const hasGranteeId = Object.prototype.hasOwnProperty.call(input, "granteeId");
-  const hasRecipientEmail = Object.prototype.hasOwnProperty.call(input, "recipientEmail");
-  if (hasGranteeId === hasRecipientEmail) problems.add("Provide exactly one recipient email address or recipient ID.");
-  const granteeId = hasGranteeId && !hasRecipientEmail ? readId(input, "granteeId", problems) : undefined;
-  let recipientEmail: string | undefined;
-  if (hasRecipientEmail && !hasGranteeId) {
-    const rawEmail = input["recipientEmail"];
-    recipientEmail = typeof rawEmail === "string" ? normaliseEmail(rawEmail) : "";
-    if (!EMAIL_PATTERN.test(recipientEmail) || recipientEmail.length > 320) problems.add("Enter a valid recipient email address.");
-  }
+  const granteeId = readId(input, "granteeId", problems);
   const capabilities = readEnumList(input, "capabilities", problems, CAPABILITIES, { min: 1, max: CAPABILITIES.length });
   const expiresAt = readOptionalDate(input, "expiresAt", problems);
   problems.throwIfAny();
 
-  const target = recipientEmail !== undefined ? { recipientEmail } : { granteeId: granteeId ?? "" };
-  const result = await ctx.repo.createOrUpdateCollectionGrant({ collectionId, actorId: userId, ...target, capabilities, expiresAt, now: ctx.now });
-  if (result.status === "recipient_not_found") throw new AppError(422, "recipient_not_found", "No registered ClipForge account matches that email address.");
+  const result = await ctx.repo.createOrUpdateCollectionGrant({ collectionId, actorId: userId, granteeId, capabilities, expiresAt, now: ctx.now });
   if (result.status !== "applied" && result.status !== "existing") throwGrantMutationError(result);
-  return { ...(granteeId !== undefined ? { granteeId } : {}), capabilities: result.grant.capabilities, expiresAt: result.grant.expiresAt?.toISOString() ?? null };
+  return { granteeId, capabilities: result.grant.capabilities, expiresAt: result.grant.expiresAt?.toISOString() ?? null };
 }
 
 export async function revokeGrant(ctx: RequestContext, rawInput: unknown): Promise<{ granteeId: string; status: "revoked" }> {

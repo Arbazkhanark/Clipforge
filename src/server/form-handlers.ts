@@ -96,7 +96,6 @@ export const collectionGrantForm = formRoute({
   handler: createGrant,
   toInput: (f) => ({
     collectionId: f.get("collectionId") ?? "",
-    ...(f.get("recipientEmail") !== null ? { recipientEmail: f.get("recipientEmail") ?? "" } : {}),
     ...(f.get("granteeId") !== null ? { granteeId: f.get("granteeId") ?? "" } : {}),
     capabilities: f.getAll("capabilities"), expiresAt: f.get("expiresAt") || null,
   }),

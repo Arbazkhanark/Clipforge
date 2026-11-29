@@ -417,7 +417,9 @@ function CollectionList({
 
           {collection.sharedByAnotherUser && (
             <div className="collection-permission-note">
-              <span>Shared collection</span>
+              <span>Shared with you by {collection.shareOwnerName || "another ClipForge user"}</span>
+              {collection.sharedAt && <p>Shared {collection.sharedAt.toLocaleDateString()}</p>}
+              {collection.shareExpiresAt && <p>Access expires {collection.shareExpiresAt.toLocaleDateString()}</p>}
               <p>
                 {collection.capabilities.length
                   ? collection.capabilities.map((capability) => CAPABILITY_LABELS[capability]).join(", ")
@@ -457,6 +459,8 @@ export function CollectionsOverviewView({
   libraryChoices = [],
   incomingAccessRequests = [],
   tab = "mine",
+  unreadShareNotificationCount = 0,
+  newlySharedNotificationCount = 0,
 }: {
   owned: CollectionCard[];
   sharedWithMe: CollectionCard[];
@@ -467,6 +471,8 @@ export function CollectionsOverviewView({
   libraryChoices?: MediaCard[];
   incomingAccessRequests?: { id: string; collectionId: string; collectionName: string; requesterId: string; requestedCapabilities: Capability[]; createdAt: Date }[];
   tab?: "mine" | "shared" | "requests";
+  unreadShareNotificationCount?: number;
+  newlySharedNotificationCount?: number;
 }) {
   const tabHref = (nextTab: "mine" | "shared" | "requests") => {
     const params = new URLSearchParams();
@@ -492,7 +498,7 @@ export function CollectionsOverviewView({
 
       <nav className="collection-tabs" aria-label="Collections sections">
         <a href={tabHref("mine")} aria-current={tab === "mine" ? "page" : undefined}>My Collections <span>{owned.length}</span></a>
-        <a href={tabHref("shared")} aria-current={tab === "shared" ? "page" : undefined}>Shared with Me <span>{sharedWithMe.length}</span></a>
+        <a href={tabHref("shared")} aria-current={tab === "shared" ? "page" : undefined}>Shared with Me <span>{sharedWithMe.length}</span>{unreadShareNotificationCount > 0 && <span aria-label={unreadShareNotificationCount + " unread collection share notifications"}> · {unreadShareNotificationCount} new</span>}</a>
         <a href={tabHref("requests")} aria-current={tab === "requests" ? "page" : undefined}>Access Requests <span>{incomingAccessRequests.length + accessRequests.filter((request) => request.status === "pending").length}</span></a>
       </nav>
 
@@ -536,6 +542,11 @@ export function CollectionsOverviewView({
           description={tab === "shared" ? "Collections other people have shared with you." : "Collections you have created and manage."}
           count={visibleCollections.length}
         />
+        {tab === "shared" && newlySharedNotificationCount > 0 && (
+          <p className="collection-inline-notice" role="status">
+            {newlySharedNotificationCount === 1 ? "A new collection was shared with you." : newlySharedNotificationCount + " new collections were shared with you."}
+          </p>
+        )}
 
         <CollectionList
           collections={visibleCollections}
@@ -787,62 +798,62 @@ function SharingManagement({ detail }: { detail: CollectionDetail }) {
             </p>
           )}
 
-          <form method="post" action="/api/forms/sharing-grant" className="collection-detail-form">
-            <input type="hidden" name="collectionId" value={collection.id} />
-
+          <form method="get" action={"/collections/" + collection.id} className="collection-detail-form" role="search">
             <label className="collection-form-field">
-              <span>Recipient email address</span>
-              <input
-                name="recipientEmail"
-                type="email"
-                required
-                maxLength={320}
-                autoComplete="email"
-                placeholder="name@example.com"
-              />
+              <span>Find an existing ClipForge user</span>
+              <input name="recipientSearch" type="search" minLength={2} maxLength={64} required
+                defaultValue={detail.recipientSearch ?? ""} placeholder="Search by name or user ID" />
             </label>
+            <button type="submit" className="collection-secondary-button">Search users</button>
+          </form>
 
-            <fieldset className="collection-capability-fieldset">
-              <legend>Permissions to grant</legend>
-              <div className="collection-checkbox-grid">
-                {CAPABILITIES.map((capability) => (
-                  <label className="collection-checkbox" key={capability}>
-                    <input type="checkbox" name="capabilities" value={capability} />
-                    <span>{CAPABILITY_LABELS[capability]}</span>
-                  </label>
-                ))}
+          {detail.recipientSearch !== undefined && (
+            detail.recipientCandidates && detail.recipientCandidates.length > 0 ? (
+              <form method="post" action="/api/forms/sharing-grant" className="collection-detail-form">
+                <input type="hidden" name="collectionId" value={collection.id} />
+                <label className="collection-form-field">
+                  <span>Select a recipient</span>
+                  <select name="granteeId" required defaultValue="">
+                    <option value="" disabled>Choose a ClipForge user</option>
+                    {detail.recipientCandidates.map((candidate, index) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {(candidate.name?.trim() || "ClipForge user") +
+                          (detail.recipientCandidates!.filter((item) => item.name === candidate.name).length > 1 ? " (" + (index + 1) + ")" : "")}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-                {sharingManagement.delegatedManagement && (
-                  <label className="collection-checkbox">
-                    <input type="checkbox" name="capabilities" value="manage" />
-                    <span>
-                      {CAPABILITY_LABELS.manage} (delegated manager; grants expire within 90 days)
-                    </span>
+                <fieldset className="collection-capability-fieldset">
+                  <legend>Permissions to grant</legend>
+                  <div className="collection-checkbox-grid">
+                    {CAPABILITIES.map((capability) => (
+                      <label className="collection-checkbox" key={capability}>
+                        <input type="checkbox" name="capabilities" value={capability} />
+                        <span>{CAPABILITY_LABELS[capability]}</span>
+                      </label>
+                    ))}
+                    {sharingManagement.delegatedManagement && (
+                      <label className="collection-checkbox">
+                        <input type="checkbox" name="capabilities" value="manage" />
+                        <span>{CAPABILITY_LABELS.manage} (delegated manager)</span>
+                      </label>
+                    )}
+                  </div>
+                </fieldset>
+                {sharingManagement.expiringGrants && (
+                  <label className="collection-form-field">
+                    <span>Expiry date (optional)</span>
+                    <input name="expiresAt" type="text" maxLength={40} placeholder="2026-12-01T10:00:00Z" />
                   </label>
                 )}
-              </div>
-            </fieldset>
-
-            {sharingManagement.expiringGrants && (
-              <label className="collection-form-field">
-                <span>Expiry date (optional)</span>
-                <input
-                  name="expiresAt"
-                  type="text"
-                  maxLength={40}
-                  placeholder="2026-12-01T10:00:00Z"
-                />
-              </label>
-            )}
-
-            <p className="collection-form-hint">
-              The server checks recipient, permissions, expiration, delegated-manager rules and your plan limit.
-            </p>
-
-            <button type="submit" className="collection-primary-button">
-              Grant collection access
-            </button>
-          </form>
+                <p className="collection-form-hint">The server validates the recipient, permissions, expiration, delegated-manager rules and plan limit.</p>
+                <button type="submit" className="collection-primary-button">Grant collection access</button>
+              </form>
+            ) : (
+              <p className="collection-form-hint">No matching users found. Try a different name or user ID.</p>
+            )
+          )}
         </div>
       )}
     </section>

@@ -8,7 +8,7 @@ import type { RequestContext } from "../src/server/context.ts";
 import { makeMedia } from "./helpers.ts";
 import { getCollectionDetail, getCollectionsOverview } from "../src/server/queries.ts";
 import { renderToStaticMarkup } from "react-dom/server";
-import { CollectionDetailView } from "../src/components/CollectionViews.tsx";
+import { CollectionDetailView, CollectionsOverviewView } from "../src/components/CollectionViews.tsx";
 import { DEFAULT_EDITING_SETTINGS } from "../src/lib/domain/editing-settings.ts";
 import { toRenderSettings } from "../src/lib/domain/editing-settings.ts";
 import { hashExportSettings } from "../src/lib/render/render-limits.ts";
@@ -151,7 +151,6 @@ test("collection owner sees safe sharing-management data; a recipient does not r
   assert.doesNotMatch(ownerHtml, /Your current plan does not include collection sharing/);
   assert.match(ownerHtml, /Revoke access/);
   assert.match(ownerHtml, /Grant access to someone/);
-  assert.match(ownerHtml, /delegated manager/);
   assert.match(ownerHtml, /Secure share links/);
   assert.match(ownerHtml, /Create one-time share link/);
   assert.match(ownerHtml, /Revoke link/);
@@ -161,6 +160,68 @@ test("collection owner sees safe sharing-management data; a recipient does not r
   assert.equal(JSON.stringify(recipientDetail).includes("sharingManagement"), false);
   assert.equal(JSON.stringify(recipientDetail).includes("granteeId"), false);
   assert.equal(renderToStaticMarkup(CollectionDetailView({ detail: recipientDetail })).includes("People with collection access"), false);
+});
+
+test("owner recipient search exposes only existing users and routes grants through internal IDs", async () => {
+  const repo = new MemoryRepository();
+  repo.plans.set("owner", "pro");
+  repo.registerSyntheticUser("owner", "Collection Owner");
+  repo.registerSyntheticUser("user-recipient-1", "Avery Recipient");
+  repo.registerSyntheticUser("user-recipient-2", "Jordan Recipient");
+  repo.registerSyntheticUser("other-user", "Unrelated");
+  const owner = context(repo, "owner");
+  await repo.createCollection({ id: "recipient-search", ownerId: "owner", name: "Find a user", visibility: "private", archived: false, mediaIds: [], createdAt: owner.now });
+
+  const detail = await getCollectionDetail(owner, "recipient-search", { recipientSearch: "Recipient" });
+  assert.deepEqual(detail.recipientCandidates, [
+    { id: "user-recipient-1", name: "Avery Recipient" },
+    { id: "user-recipient-2", name: "Jordan Recipient" },
+  ]);
+  assert.deepEqual(await repo.searchCollectionGrantRecipients({ collectionId: "recipient-search", actorId: "other-user", query: "Recipient", now: owner.now }), []);
+  const markup = renderToStaticMarkup(CollectionDetailView({ detail }));
+  assert.match(markup, /Find an existing ClipForge user/);
+  assert.match(markup, /name="granteeId"/);
+  assert.doesNotMatch(markup, /recipientEmail|type="email"/);
+  assert.match(markup, /delegated manager/);
+
+  const result = await createGrant(owner, { collectionId: "recipient-search", granteeId: "user-recipient-1", capabilities: ["view"] });
+  assert.equal(result.granteeId, "user-recipient-1");
+  assert.equal(repo.grants.some((grant) => grant.collectionId === "recipient-search" && grant.granteeId === "user-recipient-1"), true);
+});
+
+test("Shared with Me lists only valid grants with owner, date, expiry and permissions, then marks share notifications read", async () => {
+  const repo = new MemoryRepository();
+  repo.plans.set("owner", "pro");
+  repo.registerSyntheticUser("owner", "Taylor Owner");
+  repo.registerSyntheticUser("recipient", "Casey Recipient");
+  const now = new Date("2026-11-06T12:00:00Z");
+  for (const id of ["active-shared", "expired-shared", "revoked-shared"]) {
+    await repo.createCollection({ id, ownerId: "owner", name: id, visibility: "private", archived: false, mediaIds: [], createdAt: now });
+  }
+
+  const expiry = new Date("2026-11-20T12:00:00Z");
+  await createGrant(context(repo, "owner"), { collectionId: "active-shared", granteeId: "recipient", capabilities: ["view", "download"], expiresAt: expiry.toISOString() });
+  await repo.upsertGrant({ collectionId: "expired-shared", granteeId: "recipient", capabilities: ["view"], status: "active", expiresAt: new Date(now.getTime() - 1000), grantedById: "owner" });
+  await repo.upsertGrant({ collectionId: "revoked-shared", granteeId: "recipient", capabilities: ["view"], status: "revoked", expiresAt: null, grantedById: "owner" });
+
+  const overview = await getCollectionsOverview(context(repo, "recipient"), { tab: "mine" });
+  assert.equal(overview.sharedWithMe.length, 1);
+  assert.equal(overview.sharedWithMe[0]?.id, "active-shared");
+  assert.equal(overview.sharedWithMe[0]?.shareOwnerName, "Taylor Owner");
+  assert.deepEqual(overview.sharedWithMe[0]?.capabilities, ["view", "download"]);
+  assert.equal(overview.sharedWithMe[0]?.sharedAt?.getTime(), now.getTime());
+  assert.equal(overview.sharedWithMe[0]?.shareExpiresAt?.getTime(), expiry.getTime());
+  assert.equal(overview.unreadShareNotificationCount, 1);
+
+  const viewed = await getCollectionsOverview(context(repo, "recipient"), { tab: "shared" });
+  assert.equal(viewed.newlySharedNotificationCount, 1);
+  assert.equal(viewed.unreadShareNotificationCount, 0);
+  assert.equal(await repo.countUnreadCollectionShareNotifications("recipient"), 0);
+  const sharedHtml = renderToStaticMarkup(CollectionsOverviewView(viewed));
+  assert.match(sharedHtml, /Shared with you by Taylor Owner/);
+  assert.match(sharedHtml, /Access expires/);
+  assert.match(sharedHtml, /view, download/);
+  assert.match(sharedHtml, /new collection was shared with you/i);
 });
 
 test("paid Pro and active admin-granted complimentary Pro owners get full collection sharing", async () => {

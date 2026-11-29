@@ -34,34 +34,34 @@ test("Prisma repository applies the active Pro subscription policy to full grant
   assert.equal(await free.db.collectionPermission.count(), 0);
 });
 
-test("Prisma grant repository normalizes recipient emails, selects only the user ID, and checks authorization first", async () => {
+test("Prisma sharing keeps internal IDs and notification writes transactional", async () => {
   const { db, repo } = await setupPrismaSharing("pro");
-  const originalFindUnique = db.user.findUnique.bind(db.user);
-  let emailLookupCount = 0;
-  let emailLookupSelect: Record<string, boolean> | undefined;
-  db.user.findUnique = async (args) => {
-    if (typeof args.where["email"] === "string") {
-      emailLookupCount += 1;
-      emailLookupSelect = args.select;
-    }
-    return originalFindUnique(args);
+  const input = { collectionId: "col", actorId: "owner", granteeId: "recipient", capabilities: ["view"] as Capability[], expiresAt: null, now: NOW };
+  const originalUserFindMany = db.user.findMany.bind(db.user);
+  let userSearchSelect: Record<string, boolean> | undefined;
+  db.user.findMany = async (args) => {
+    const queryArgs = args ?? {};
+    if (queryArgs.select?.["id"] === true && queryArgs.select?.["name"] === true) userSearchSelect = queryArgs.select;
+    return originalUserFindMany(args);
   };
+  assert.deepEqual(await repo.searchCollectionGrantRecipients({ collectionId: "col", actorId: "owner", query: "recipient", now: NOW }), [{ id: "recipient", name: null }, { id: "recipient-2", name: null }]);
+  assert.deepEqual(userSearchSelect, { id: true, name: true }, "recipient discovery selects only display identity fields");
+  assert.deepEqual(await repo.searchCollectionGrantRecipients({ collectionId: "col", actorId: "recipient-2", query: "recipient", now: NOW }), [], "non-managers cannot search recipients");
 
-  const input = { collectionId: "col", actorId: "owner", recipientEmail: "  RECIPIENT@EXAMPLE.TEST ", capabilities: ["view"] as Capability[], expiresAt: null, now: NOW };
   const created = await repo.createOrUpdateCollectionGrant(input);
   assert.equal(created.status, "applied");
-  assert.equal(emailLookupCount, 1);
-  assert.deepEqual(emailLookupSelect, { id: true });
   assert.equal(await db.collectionPermission.count({ where: { collectionId: "col", granteeId: "recipient" } }), 1);
+  assert.equal(await repo.countUnreadCollectionShareNotifications("recipient"), 1);
 
   const duplicate = await repo.createOrUpdateCollectionGrant(input);
   assert.equal(duplicate.status, "existing");
   assert.equal(await db.collectionPermission.count({ where: { collectionId: "col", granteeId: "recipient" } }), 1);
   assert.equal(await db.auditLog.count({ where: { action: "sharing.grant_created" } }), 1);
-
-  const unauthorized = await repo.createOrUpdateCollectionGrant({ ...input, actorId: "recipient-2" });
-  assert.equal(unauthorized.status, "not_found");
-  assert.equal(emailLookupCount, 2, "unauthorized actor must be rejected before recipient-email lookup");
+  assert.equal(await repo.countUnreadCollectionShareNotifications("recipient"), 1, "an idempotent retry does not create a duplicate notification");
+  await db.notification.create({ data: { userId: "recipient-2", type: "collection_shared", payload: { collectionId: "another-collection" }, dedupeKey: "other-share-notification", readAt: null } });
+  assert.equal(await repo.markCollectionShareNotificationsRead("recipient", NOW), 1);
+  assert.equal(await repo.countUnreadCollectionShareNotifications("recipient"), 0);
+  assert.equal(await repo.countUnreadCollectionShareNotifications("recipient-2"), 1, "read markers remain scoped to the signed-in recipient");
 });
 
 test("fake-Prisma concurrent sharing grants enforce the owner cap; identical retries do not add audits", async () => {
@@ -86,8 +86,10 @@ test("fake-Prisma grant audit failure rolls back; revoke audit failure preserves
   await assert.rejects(() => repo.createOrUpdateCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: "recipient", capabilities: ["view"], expiresAt: null, now: NOW }));
   assert.equal(await db.collectionPermission.count({ where: { collectionId: "col" } }), 0);
   assert.equal(await db.auditLog.count(), 0);
+  assert.equal(await db.notification.count({ where: { userId: "recipient", type: "collection_shared" } }), 0);
   db.auditLog.create = originalAuditCreate;
   await repo.createOrUpdateCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: "recipient", capabilities: ["view"], expiresAt: null, now: NOW });
+  assert.equal(await db.notification.count({ where: { userId: "recipient", type: "collection_shared" } }), 1);
   db.auditLog.create = async (args) => { if (args.data["action"] === "sharing.grant_revoked") throw new Error("injected audit failure"); return originalAuditCreate(args); };
   await assert.rejects(() => repo.revokeCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: "recipient", now: NOW }));
   assert.equal((await db.collectionPermission.findFirst({ where: { collectionId: "col", granteeId: "recipient" } }))?.["status"], "active");
@@ -121,6 +123,7 @@ test("fake-Prisma access requests are owner/requester scoped, idempotent, and ap
   const approvedGrant = await db.collectionPermission.findUnique({ where: { collectionId_granteeId: { collectionId: "col", granteeId: "recipient" } } });
   assert.deepEqual(approvedGrant?.["capabilities"], ["view", "use_in_cycle"]);
   assert.equal(await db.auditLog.count({ where: { action: "sharing.access_request_approved" } }), 1);
+  assert.equal(await repo.countUnreadCollectionShareNotifications("recipient"), 1, "approval that creates a grant also creates an in-app share notification");
   assert.equal((await repo.decideCollectionAccessRequest({ collectionId: "col", requestId: "req-1", ownerId: "owner", decision: "rejected", now: NOW })).status, "already_decided");
   assert.deepEqual(db.lockLog.slice(-3), ["user:owner", "user:recipient", "collection:col"]);
 });

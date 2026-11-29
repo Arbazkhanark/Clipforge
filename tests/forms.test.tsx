@@ -156,68 +156,6 @@ test("owner sharing forms reuse the existing grant policies, CSRF protection, re
   assert.equal(repo.audit.filter((entry) => entry.action === "sharing.grant_revoked").length, 1);
 });
 
-test("collection sharing resolves a normalized registered email without returning its internal ID", async () => {
-  const recipientId = "synthetic-email-recipient";
-  repo.registerSyntheticUser(recipientId, "recipient@example.test");
-
-  const response = await collectionGrantForm(formPost("/api/forms/sharing-grant", [
-    ["collectionId", "demo-col-1"], ["recipientEmail", "  Recipient@Example.Test  "], ["capabilities", "view"],
-  ]));
-
-  assert.equal(location(response), "/collections/demo-col-1?notice=sharing_grant_created");
-  assert.equal(repo.grants.filter((grant) => grant.collectionId === "demo-col-1" && grant.granteeId === recipientId).length, 1);
-  assert.equal(response.headers.get("location")?.includes(recipientId), false);
-  assert.equal(response.headers.get("location")?.includes("recipient@example.test"), false);
-});
-
-test("collection sharing reports unknown and malformed recipient emails safely", async () => {
-  const unknownEmail = "unknown-recipient@example.test";
-  const unknown = await collectionGrantForm(formPost("/api/forms/sharing-grant", [
-    ["collectionId", "demo-col-1"], ["recipientEmail", unknownEmail], ["capabilities", "view"],
-  ]));
-  assert.equal(location(unknown), "/collections/demo-col-1?error=recipient_not_found");
-  assert.equal(FLASH_ERRORS.recipient_not_found.includes(unknownEmail), false);
-  assert.equal(unknown.headers.get("location")?.includes(unknownEmail), false);
-
-  const malformedEmail = "not-an-email";
-  const malformed = await collectionGrantForm(formPost("/api/forms/sharing-grant", [
-    ["collectionId", "demo-col-1"], ["recipientEmail", malformedEmail], ["capabilities", "view"],
-  ]));
-  assert.equal(location(malformed), "/collections/demo-col-1?error=validation_failed");
-  assert.equal(malformed.headers.get("location")?.includes(malformedEmail), false);
-  assert.equal(repo.grants.some((grant) => grant.collectionId === "demo-col-1"), false);
-});
-
-test("collection sharing rejects both recipient fields and unauthorized email lookups", async () => {
-  const recipientId = "synthetic-email-recipient";
-  repo.registerSyntheticUser(recipientId, "recipient@example.test");
-  const bothFields = await collectionGrantForm(formPost("/api/forms/sharing-grant", [
-    ["collectionId", "demo-col-1"], ["granteeId", recipientId], ["recipientEmail", "recipient@example.test"], ["capabilities", "view"],
-  ]));
-  assert.equal(location(bothFields), "/collections/demo-col-1?error=validation_failed");
-
-  setRuntimeForTests(runtime(DEMO_OTHER_USER_ID));
-  const unauthorized = await collectionGrantForm(formPost("/api/forms/sharing-grant", [
-    ["collectionId", "demo-col-1"], ["recipientEmail", "recipient@example.test"], ["capabilities", "view"],
-  ]));
-  assert.equal(location(unauthorized), "/collections/demo-col-1?error=not_found");
-  assert.equal(repo.grants.some((grant) => grant.collectionId === "demo-col-1" && grant.granteeId === recipientId), false);
-  assert.equal(repo.audit.some((entry) => entry.action === "sharing.grant_created"), false);
-});
-
-test("repeated collection sharing submission is idempotent for an email recipient", async () => {
-  const recipientId = "synthetic-email-recipient";
-  repo.registerSyntheticUser(recipientId, "recipient@example.test");
-  const fields: [string, string][] = [
-    ["collectionId", "demo-col-1"], ["recipientEmail", "recipient@example.test"], ["capabilities", "view"],
-  ];
-
-  assert.equal(location(await collectionGrantForm(formPost("/api/forms/sharing-grant", fields))), "/collections/demo-col-1?notice=sharing_grant_created");
-  assert.equal(location(await collectionGrantForm(formPost("/api/forms/sharing-grant", fields))), "/collections/demo-col-1?notice=sharing_grant_created");
-  assert.equal(repo.grants.filter((grant) => grant.collectionId === "demo-col-1" && grant.granteeId === recipientId).length, 1);
-  assert.equal(repo.audit.filter((entry) => entry.action === "sharing.grant_created").length, 1);
-});
-
 test("access-request forms are session-scoped, CSRF protected, and expose decisions only to the collection owner", async () => {
   setRuntimeForTests(runtime(DEMO_OTHER_USER_ID));
   const crossSite = await collectionAccessRequestForm(formPost("/api/forms/access-request", [

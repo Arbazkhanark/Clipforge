@@ -159,16 +159,13 @@ export interface EditedReplacementClaim { workerId: string; now: Date; leaseSeco
 export interface EditedReplacementCommitInput { jobId: string; ownerId: string; lockToken: string; now: Date; media: MediaAsset; storageKey: string; verificationJob: MediaVerificationJobRecord; limitBytes: number; }
 export type EditedReplacementCommitResult = "applied" | "existing" | "stale" | "unauthorized" | "quota" | "conflict";
 export type EditedReplacementFinalizeResult = "applied" | "existing" | "stale" | "unverified" | "dependency" | "membership_changed" | "conflict";
-type CreateCollectionGrantBase = { collectionId: string; actorId: string; capabilities: Capability[]; expiresAt: Date | null; now: Date };
-/** Existing trusted callers may target an internal ID; the form path may target a normalized email resolved inside the repository transaction. */
-export type CreateCollectionGrantInput = CreateCollectionGrantBase & (
-  | { granteeId: string; recipientEmail?: never }
-  | { recipientEmail: string; granteeId?: never }
-);
+export interface CreateCollectionGrantInput { collectionId: string; actorId: string; granteeId: string; capabilities: Capability[]; expiresAt: Date | null; now: Date; }
 export interface RevokeCollectionGrantInput { collectionId: string; actorId: string; granteeId: string; now: Date; }
 export type CollectionGrantMutationResult =
   | { status: "applied" | "existing"; grant: CollectionPermissionGrant }
-  | { status: "not_found" | "recipient_not_found" | "forbidden" | "plan_limit" | "invalid" | "conflict"; reason?: string };
+  | { status: "not_found" | "forbidden" | "plan_limit" | "invalid" | "conflict"; reason?: string };
+export interface SharedCollectionSummary { collection: VideoCollection; ownerName: string | null; sharedAt: Date; expiresAt: Date | null; capabilities: Capability[]; }
+export interface ShareRecipientCandidate { id: string; name: string | null; }
 export interface RazorpaySubscriptionEventInput { providerEventId: string; eventType: string; subscriptionId?: string; newStatus?: SubscriptionStatus; createdAt?: number; currentPeriodEnd?: number; payment?: { id: string; amount: number; currency: string; status: string }; }
 export type RazorpaySubscriptionEventResult = "applied" | "duplicate" | "ignored" | "stale" | "invalid_transition" | "unknown_subscription";
 export type RazorpayIntentStatus = "creating" | "created" | "active" | "failed" | "manual_review" | "cancelled" | "expired";
@@ -418,6 +415,12 @@ export interface Repository {
   listCollectionsForOwner(userId: string): Promise<VideoCollection[]>;
   /** Collections other people shared with this user through a currently valid grant. */
   listCollectionsSharedWith(userId: string, now: Date): Promise<VideoCollection[]>;
+  /** Safe metadata for the active direct grants shown in Shared with Me. */
+  listSharedCollectionSummaries(userId: string, now: Date): Promise<SharedCollectionSummary[]>;
+  /** Search is limited to a collection the actor can manage; results never include email addresses. */
+  searchCollectionGrantRecipients(input: { collectionId: string; actorId: string; query: string; now: Date }): Promise<ShareRecipientCandidate[]>;
+  countUnreadCollectionShareNotifications(userId: string): Promise<number>;
+  markCollectionShareNotificationsRead(userId: string, now: Date): Promise<number>;
   listCyclesForOwner(userId: string): Promise<CycleRecord[]>;
   getStorageUsedBytes(userId: string): Promise<number>;
   getMonthlyUsage(userId: string, monthStart: Date): Promise<{ processingSeconds: number; exports: number }>;
