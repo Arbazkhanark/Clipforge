@@ -35,7 +35,7 @@
 //       <fieldset>
 //         <legend>Shape</legend>
 //         <p><label>Aspect ratio<br /><select name="aspect" defaultValue={settings.aspect}>{ASPECT_RATIOS.map((a) => <option key={a} value={a}>{ASPECT_LABELS[a]}</option>)}</select></label></p>
-//         <p><label>Zoom: <output id="editor-range-zoom-value">{formatEditorZoomPercent(settings.zoom)}</output><br /><input type="range" name="zoom" min={1} max={3} step={0.05} defaultValue={settings.zoom} /></label></p>
+//         <p><label>Zoom: <output id="editor-range-zoom-value">{formatEditorZoomPercent(settings.zoom)}</output><br /><input type="range" name="zoom" min={0.1} max={5} step={0.05} defaultValue={settings.zoom} /></label></p>
 //         <p className="editor-zoom-actions" aria-label="Zoom controls">
 //           <button type="button" data-zoom-action="out" aria-label="Zoom out">−</button>{" "}
 //           <button type="button" data-zoom-action="in" aria-label="Zoom in">+</button>{" "}
@@ -147,6 +147,7 @@ import { EditorSession } from "./EditorSession.tsx";
 import { EditorVideoPreview } from "./EditorVideoPreview.tsx";
 import { Thumbnail } from "./MediaTable.tsx";
 import { EditedMediaRetentionChoice } from "./EditedMediaRetentionChoice.tsx";
+import { CompositionLayerManager } from "./CompositionLayerManager.tsx";
 import type { EditorPageData } from "../server/queries.ts";
 
 const ASPECT_LABELS: Record<(typeof ASPECT_RATIOS)[number], string> = {
@@ -188,11 +189,13 @@ export function EditorPreview({ data }: { data: EditorPageData }) {
           settings={data.settings}
           maxResolution={data.maxResolution}
           formId="editor-form"
-          images={data.logoChoices.map((image) => ({
+          images={data.compositionChoices.map((image) => ({
             id: image.id,
             url: fileUrl(image.id),
             width: image.width,
             height: image.height,
+            kind: image.kind,
+            mimeType: image.mimeType ?? null,
           }))}
         />
       </div>
@@ -338,8 +341,8 @@ export function EditorForm({ data }: { data: EditorPageData }) {
             id="editor-zoom"
             type="range"
             name="zoom"
-            min={1}
-            max={3}
+            min={0.1}
+            max={5}
             step={0.05}
             defaultValue={settings.zoom}
           />
@@ -349,6 +352,7 @@ export function EditorForm({ data }: { data: EditorPageData }) {
           <button type="button" data-zoom-action="out" aria-label="Zoom out">−</button>
           <button type="button" data-zoom-action="in" aria-label="Zoom in">+</button>
           <button type="button" data-zoom-action="reset">Reset zoom</button>
+          <button type="button" data-zoom-action="fit">Fit selected layer</button>
         </div>
 
         <div className="editor-control-grid">
@@ -358,8 +362,15 @@ export function EditorForm({ data }: { data: EditorPageData }) {
         </fieldset>
       </details>
 
+      <details className="editor-accordion" open>
+        <summary className="editor-accordion-summary"><span className="editor-section-number">03</span><span className="editor-accordion-title">Composition layers</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
+        <fieldset className="editor-section"><legend className="sr-only">Composition layers</legend>
+          <CompositionLayerManager initialLayers={settings.layers ?? []} sourceId={source.id} assets={data.compositionChoices} formId="editor-form" />
+        </fieldset>
+      </details>
+
       <details className="editor-accordion">
-        <summary className="editor-accordion-summary"><span className="editor-section-number">03</span><span className="editor-accordion-title">Background</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
+        <summary className="editor-accordion-summary"><span className="editor-section-number">04</span><span className="editor-accordion-title">Background</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
         <fieldset className="editor-section">
         <legend className="sr-only">Background</legend>
         <p className="editor-section-description">
@@ -426,7 +437,7 @@ export function EditorForm({ data }: { data: EditorPageData }) {
       </details>
 
       <details className="editor-accordion">
-        <summary className="editor-accordion-summary"><span className="editor-section-number">04</span><span className="editor-accordion-title">Border</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
+        <summary className="editor-accordion-summary"><span className="editor-section-number">05</span><span className="editor-accordion-title">Border</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
         <fieldset className="editor-section">
         <legend className="sr-only">Border</legend>
         <p className="editor-section-description">
@@ -461,7 +472,7 @@ export function EditorForm({ data }: { data: EditorPageData }) {
       </details>
 
       <details className="editor-accordion">
-        <summary className="editor-accordion-summary"><span className="editor-section-number">05</span><span className="editor-accordion-title">Logo</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
+        <summary className="editor-accordion-summary"><span className="editor-section-number">06</span><span className="editor-accordion-title">Logo</span><span className="editor-accordion-chevron" aria-hidden="true">⌄</span></summary>
         <fieldset className="editor-section">
         <legend className="sr-only">Logo</legend>
         <p className="editor-section-description">

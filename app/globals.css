@@ -7073,6 +7073,48 @@ body.clipforge-dark .media-detail-remove-panel { border-color: #644136; backgrou
   background: transparent;
 }
 
+.editor-page .composition-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  color: var(--ed-text);
+}
+
+.editor-page .composition-panel > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.editor-page .composition-panel h3 { margin: 2px 0 4px; font-size: 1rem; }
+.editor-page .composition-panel header p { margin: 0; color: var(--ed-muted); font-size: .78rem; }
+.editor-page .composition-layer-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.editor-page .composition-layer-list li { display: grid; grid-template-columns: minmax(0, 1fr) repeat(6, 34px); align-items: center; gap: 4px; padding: 5px; border: 1px solid var(--ed-border); border-radius: 10px; background: var(--ed-panel-soft); }
+.editor-page .composition-layer-list li.is-selected { border-color: var(--ed-accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ed-accent) 28%, transparent); }
+.editor-page .composition-layer-list button { min-width: 0; min-height: 34px; padding: 4px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ed-text); font: inherit; cursor: pointer; }
+.editor-page .composition-layer-list button:hover:not(:disabled) { border-color: var(--ed-border); background: var(--ed-panel); }
+.editor-page .composition-layer-list button:disabled { opacity: .4; cursor: not-allowed; }
+.editor-page .composition-layer-list .composition-layer-select { display: flex; align-items: center; gap: 8px; text-align: left; }
+.editor-page .composition-layer-select > span:first-child { display: grid; flex: 0 0 28px; width: 28px; height: 28px; place-items: center; border-radius: 7px; background: color-mix(in srgb, var(--ed-accent) 14%, var(--ed-panel)); color: var(--ed-accent); font-size: .7rem; font-weight: 800; }
+.editor-page .composition-layer-thumbnail { overflow: hidden; }
+.editor-page .composition-layer-thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.editor-page .composition-layer-select > span:last-child { display: grid; min-width: 0; }
+.editor-page .composition-layer-select strong { overflow: hidden; font-size: .76rem; text-overflow: ellipsis; white-space: nowrap; }
+.editor-page .composition-layer-select small { color: var(--ed-muted); font-size: .66rem; }
+.editor-page .composition-inspector { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--ed-border); border-radius: 10px; background: var(--ed-panel); }
+.editor-page .composition-inspector legend { max-width: 90%; padding: 0 5px; color: var(--ed-muted); font-size: .74rem; }
+.editor-page .composition-inspector .editor-control-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.editor-page .composition-panel .editor-help-text { margin: 0; }
+.editor-page .editor-zoom-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.editor-page .editor-zoom-actions button { min-height: 36px; padding-inline: 10px; }
+
+@media (max-width: 520px) {
+  .editor-page .composition-layer-list li { grid-template-columns: minmax(0, 1fr) repeat(6, 29px); gap: 2px; padding: 3px; }
+  .editor-page .composition-layer-list button { min-height: 30px; }
+  .editor-page .composition-inspector .editor-control-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 .editor-page .editor-primary-button,
 .editor-page .editor-render-button,
 .editor-page .editor-save-settings,

@@ -2677,6 +2677,11 @@ export class PrismaRepository implements Repository {
       }
       const owned = await tx.mediaAsset.findMany({ where: { id: { in: mediaIds }, ownerId: input.ownerId, status: "active", kind: "video" }, select: { id: true } });
       if (owned.length !== mediaIds.length) return "not_owned";
+      if ((input.requiredMediaIds?.length ?? 0) > 0) {
+        const requiredMediaIds = input.requiredMediaIds ?? [];
+        const assets = await tx.mediaAsset.findMany({ where: { id: { in: requiredMediaIds }, ownerId: input.ownerId, status: "active" }, select: { id: true } });
+        if (assets.length !== new Set(requiredMediaIds).size) return "not_owned";
+      }
       if (input.requiredImageIds.length > 0) {
         const images = await tx.mediaAsset.findMany({ where: { id: { in: input.requiredImageIds }, ownerId: input.ownerId, status: "active", kind: "image" }, select: { id: true } });
         if (images.length !== new Set(input.requiredImageIds).size) return "not_owned";

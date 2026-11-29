@@ -98,6 +98,7 @@ export interface ApplyVideoSettingsBatchInput {
   templates: EditingTemplateRecord[];
   expectedSettings: { name: string; settings: EditingSettings | null }[];
   requiredImageIds: string[];
+  requiredMediaIds?: string[];
   audit: AuditEntry;
 }
 export type ApplyVideoSettingsBatchResult = "applied" | "existing" | "not_owned" | "conflict";

@@ -4,11 +4,13 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   buildRenderArgs, canvasSizeFor, validateRenderSettings, parseProgressSeconds, progressPercent, validateRenderOutput,
   InvalidRenderSettingsError, type RenderSettings, type SourceVideoInfo,
 } from "../src/lib/render/ffmpeg-command.ts";
 import { renderVideo, probeVideo, readPixel } from "../src/lib/render/render-runner.ts";
+import { hashExportSettings } from "../src/lib/render/render-limits.ts";
 
 const SOURCE: SourceVideoInfo = { width: 320, height: 240, durationSeconds: 2 };
 const settings = (over: Partial<RenderSettings> = {}): RenderSettings => ({
@@ -44,12 +46,34 @@ test("zoom and offsets move/size the main video", () => {
 test("settings are validated; unsafe colours cannot reach the filter graph", () => {
   const evil = settings({ background: { kind: "solid", colorHex: "#ff0000[x];movie=/etc/passwd" } });
   assert.throws(() => buildRenderArgs({ inputPath: "i", outputPath: "o", source: SOURCE, settings: evil }), InvalidRenderSettingsError);
-  const bad: Partial<RenderSettings>[] = [{ zoom: 0.5 }, { zoom: 4 }, { offsetX: 2 }, { aspect: "2:1" as never }, { maxResolution: "4k" as never },
+  const bad: Partial<RenderSettings>[] = [{ zoom: 0.05 }, { zoom: 5.1 }, { offsetX: 2 }, { aspect: "2:1" as never }, { maxResolution: "4k" as never },
     { border: { thicknessPx: 99, colorHex: "#000000" } }, { border: { thicknessPx: 1.5, colorHex: "#000000" } }, { border: { thicknessPx: 5, colorHex: "red" } },
     { background: { kind: "blur", strength: 100 } }, { logo: { widthFraction: 0.9, centerX: 0.5, centerY: 0.5, opacity: 1 } }];
   for (const over of bad) assert.ok(validateRenderSettings(settings(over), SOURCE).length > 0, JSON.stringify(over));
   assert.throws(() => buildRenderArgs({ inputPath: "i", outputPath: "o", source: SOURCE, settings: settings({ logo: { widthFraction: 0.2, centerX: 0.5, centerY: 0.5, opacity: 1 } }) }), /logo file/);
   assert.equal(validateRenderSettings(settings(), { width: 0, height: 0, durationSeconds: 0 }).length, 1);
+});
+
+test("composition FFmpeg plan preserves layer order, media inputs, transparency, per-layer border and geometry", () => {
+  const main = { id: "main", mediaId: "source", name: "Main", kind: "video" as const, role: "main" as const, x: 0.5, y: 0.5, width: 0.4, height: 0.6, opacity: 1, fit: "contain" as const, visible: true, locked: false, border: { thicknessPx: 0, colorHex: "#ffffff" } };
+  const image = { ...main, id: "image", mediaId: "picture", name: "Overlay image", kind: "image" as const, role: "overlay" as const, x: 0.8, y: 0.8, width: 0.2, height: 0.2, opacity: 0.5, border: { thicknessPx: 4, colorHex: "#112233" } };
+  const gif = { ...image, id: "gif", mediaId: "animation", name: "GIF", kind: "gif" as const, role: "logo" as const, x: 0.2, y: 0.2, visible: false };
+  const plan = buildRenderArgs({ inputPath: "source.mp4", outputPath: "out.mp4", layerPaths: { image: "picture.png" }, source: SOURCE, settings: settings({ layers: [main, image, gif] }) });
+  assert.ok(plan.args.includes("picture.png")); assert.equal(plan.args.includes("animation"), false, "hidden layers do not add input files");
+  const graph = plan.args[plan.args.indexOf("-filter_complex") + 1]!;
+  assert.ok(graph.includes("format=rgba,scale=") && graph.includes("color=0x112233") && graph.includes("colorchannelmixer=aa=0.500"));
+  assert.ok(graph.includes("overlay=500:892:shortest=1"));
+  assert.deepEqual(plan.mainVideo, { width: 288, height: 768, x: 216, y: 256 });
+  assert.throws(() => buildRenderArgs({ inputPath: "source.mp4", outputPath: "out.mp4", source: SOURCE, settings: settings({ layers: [main, image] }) }), /media file/);
+});
+
+test("legacy render idempotency hashes remain stable while layer configuration affects new hashes", () => {
+  const legacy = settings();
+  const legacyBody = { sourceMediaId: "source", aspect: legacy.aspect, maxResolution: legacy.maxResolution, background: legacy.background, zoom: legacy.zoom, offsetX: legacy.offsetX, offsetY: legacy.offsetY, border: legacy.border, logo: null, logoMediaId: null, backgroundMediaId: null };
+  const expected = createHash("sha256").update(JSON.stringify(legacyBody)).digest("hex");
+  assert.equal(hashExportSettings("source", legacy, null, null), expected);
+  const main = { id: "main", mediaId: "source", name: "Main", kind: "video" as const, role: "main" as const, x: 0.5, y: 0.5, width: 0.5, height: 0.5, opacity: 1, fit: "contain" as const, visible: true, locked: false, border: { thicknessPx: 0, colorHex: "#ffffff" } };
+  assert.notEqual(hashExportSettings("source", { ...legacy, layers: [main] }, null, null), expected);
 });
 
 test("the plan's resolution cap is applied to the actual command", () => {

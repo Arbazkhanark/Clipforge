@@ -56,7 +56,7 @@ test("view models contain ONLY whitelisted fields (no storage keys, urls, owner 
   const everything = JSON.stringify([await getMediaLibrary(ctx, 1), await getCollectionsOverview(ctx), await getCollectionDetail(ctx, "demo-shared-col-1"), await getDashboardData(ctx)]);
   assert.ok(!/storageKey|ownerId|granteeId|grantedById|https?:|s3/i.test(everything), everything.slice(0, 200));
   const media = (await getMediaLibrary(ctx, 1)).items[0]!;
-  assert.deepEqual(Object.keys(media).sort(), ["collectionMemberships", "createdAt", "durationMs", "hasSavedEditorSettings", "hasThumbnail", "height", "id", "kind", "matchingTemplateName", "sizeBytes", "status", "title", "validation", "verification", "width"]);
+  assert.deepEqual(Object.keys(media).sort(), ["collectionMemberships", "createdAt", "durationMs", "hasSavedEditorSettings", "hasThumbnail", "height", "id", "kind", "matchingTemplateName", "mimeType", "sizeBytes", "status", "title", "validation", "verification", "width"]);
   assert.equal(media.verification?.status, "legacy_unverified");
 });
 

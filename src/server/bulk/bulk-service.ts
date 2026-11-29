@@ -67,7 +67,21 @@ async function classify(ctx: RequestContext, userId: string, mediaIds: string[],
       const image = await ctx.repo.getMedia(merged.settings.background.mediaId);
       if (!image || image.ownerId !== userId || image.status !== "active" || image.kind !== "image") throw validationFailed(["The style's background must be one of your active images."]);
     }
-    videos.push({ mediaId: media.id, title: media.title ?? "Untitled", notes: merged.notes, before, after: merged.settings, applyStatus: "pending" });
+    let after = merged.settings;
+    if (after.layers) {
+      const main = after.layers.find((layer) => layer.role === "main");
+      if (!main || (main.mediaId !== media.id && main.mediaId !== "__source__")) throw validationFailed(["The composition's main layer must match each selected video."]);
+      for (const layer of after.layers) {
+        if (layer.role === "main") continue;
+        const asset = await ctx.repo.getMedia(layer.mediaId);
+        const actualKind = asset?.mimeType === "image/gif" ? "gif" : asset?.kind ?? "video";
+        if (!asset || asset.ownerId !== userId || asset.status !== "active" || actualKind !== layer.kind || (layer.kind === "video" && sourceRenderProblems(asset).length > 0)) {
+          throw validationFailed([`Layer “${layer.name}” must use an active compatible asset from your library.`]);
+        }
+      }
+      after = { ...after, layers: after.layers.map((layer) => layer.role === "main" ? { ...layer, mediaId: media.id } : layer) };
+    }
+    videos.push({ mediaId: media.id, title: media.title ?? "Untitled", notes: merged.notes, before, after, applyStatus: "pending" });
   }
   return { videos, skipped };
 }
@@ -83,7 +97,7 @@ export async function reviewBulkEdit(ctx: RequestContext, rawInput: unknown): Pr
     const validStyle = parseEditingSettings(style.settings);
     if (!validStyle.ok) throw validationFailed(["That saved style is invalid and cannot be applied."]);
     styleName = style.name;
-    patch = patchFromStyle(validStyle.settings, parsed.copyTemplateTrim);
+    patch = patchFromStyle(validStyle.settings, parsed.copyTemplateTrim, parsed.useComposition);
     parsed.lines = [`Saved style: ${style.name}`, parsed.copyTemplateTrim ? "Trim range: copied from the style" : "Trim range: preserved for each video"];
   }
   const plan = getPlan(await ctx.repo.getPlanIdForUser(userId, ctx.now));
@@ -112,9 +126,10 @@ export async function applyBulkEdit(ctx: RequestContext, rawInput: unknown): Pro
   }
   const templates = draft.videos.map((video) => ({ id: ctx.newId(), ownerId: userId, name: videoSettingsName(video.mediaId), settings: video.after, createdAt: ctx.now }));
   const operationFingerprint = createHash("sha256").update(JSON.stringify({ ownerId: userId, videos: [...draft.videos].sort((a, b) => a.mediaId.localeCompare(b.mediaId)).map((video) => [video.mediaId, video.before, video.after]) })).digest("hex");
-  const requiredImageIds = [...new Set(draft.videos.flatMap((video) => [video.after.logo?.mediaId, video.after.background.kind === "image" ? video.after.background.mediaId : undefined].filter((id): id is string => Boolean(id))))];
+  const requiredImageIds = [...new Set(draft.videos.flatMap((video) => [video.after.logo?.mediaId, video.after.background.kind === "image" ? video.after.background.mediaId : undefined, ...(video.after.layers ?? []).filter((layer) => layer.role !== "main" && layer.kind !== "video").map((layer) => layer.mediaId)].filter((id): id is string => Boolean(id))))];
+  const requiredMediaIds = [...new Set(draft.videos.flatMap((video) => video.after.layers?.filter((layer) => layer.role !== "main").map((layer) => layer.mediaId) ?? []))];
   try {
-    const result = await ctx.repo.applyVideoSettingsBatch({ ownerId: userId, operationId: draft.id, operationFingerprint, templates, expectedSettings: draft.videos.map((video) => ({ name: videoSettingsName(video.mediaId), settings: video.before })), requiredImageIds, audit: { actorId: userId, action: "editor.bulk_applied", entityType: "BulkEditDraft", entityId: draft.id, metadata: { operationFingerprint, updated: draft.videos.length, fields: draft.lines } } });
+    const result = await ctx.repo.applyVideoSettingsBatch({ ownerId: userId, operationId: draft.id, operationFingerprint, templates, expectedSettings: draft.videos.map((video) => ({ name: videoSettingsName(video.mediaId), settings: video.before })), requiredImageIds, requiredMediaIds, audit: { actorId: userId, action: "editor.bulk_applied", entityType: "BulkEditDraft", entityId: draft.id, metadata: { operationFingerprint, updated: draft.videos.length, fields: draft.lines } } });
     if (result === "not_owned") throw notFound("Selected video");
     if (result === "conflict") throw conflict("This bulk edit conflicts with an earlier operation. Review the videos and try again.");
     draft.applied = true; draft.applyError = undefined; draft.videos.forEach((video) => { video.applyStatus = "applied"; });
@@ -167,7 +182,7 @@ export function batchJobs(ctx: RequestContext, batch: RenderBatch): { title: str
   });
 }
 
-function readBulk(rawInput: unknown): { mediaIds: string[]; patch: SettingsPatch; lines: string[]; styleTemplateId?: string; copyTemplateTrim: boolean } {
+function readBulk(rawInput: unknown): { mediaIds: string[]; patch: SettingsPatch; lines: string[]; styleTemplateId?: string; copyTemplateTrim: boolean; useComposition: boolean } {
   if (typeof rawInput !== "object" || rawInput === null) throw validationFailed(["The bulk edit is not valid."]);
   const input = rawInput as Record<string, unknown>;
   const get = (key: string): string | undefined => typeof input[key] === "string" ? input[key] : undefined;
@@ -177,7 +192,7 @@ function readBulk(rawInput: unknown): { mediaIds: string[]; patch: SettingsPatch
   return parsed;
 }
 
-function patchFromStyle(settings: EditingSettings, copyTrim: boolean): SettingsPatch {
+function patchFromStyle(settings: EditingSettings, copyTrim: boolean, useComposition: boolean): SettingsPatch {
   return {
     aspect: settings.aspect,
     backgroundKind: settings.background.kind,
@@ -187,6 +202,7 @@ function patchFromStyle(settings: EditingSettings, copyTrim: boolean): SettingsP
     zoom: settings.zoom, offsetX: settings.offsetX, offsetY: settings.offsetY,
     borderEnabled: settings.border.thicknessPx > 0, borderColor: settings.border.colorHex, borderThickness: settings.border.thicknessPx,
     ...(settings.logo ? { logoMediaId: settings.logo.mediaId, logoPosition: { centerX: settings.logo.centerX, centerY: settings.logo.centerY }, logoSize: settings.logo.widthFraction, logoOpacity: settings.logo.opacity } : { clearLogo: true }),
+    ...(useComposition && settings.layers ? { layers: settings.layers } : {}),
     ...(copyTrim ? { trim: { ...settings.trim } } : {}),
   };
 }

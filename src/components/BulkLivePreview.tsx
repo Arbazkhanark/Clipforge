@@ -110,7 +110,7 @@ export function BulkLivePreview({ videos, images, templates, maxResolution, form
         controlledSettings={settings}
         maxResolution={maxResolution}
         formId="bulk-live-preview-no-associated-editor-form"
-        images={images.map((image) => ({ id: image.id, url: fileUrl(image.id), width: image.width ?? null, height: image.height ?? null }))}
+        images={images.map((image) => ({ id: image.id, url: fileUrl(image.id), width: image.width ?? null, height: image.height ?? null, kind: image.kind, mimeType: image.mimeType ?? null }))}
       />
       <p className="bulk-live-preview-status" role="status" aria-live="polite">{previewNotice || "Choose a template or enable a setting to preview it here."}</p>
       <p className="bulk-live-preview-disclaimer">This is a browser preview of the composition, not a rendered export. Use “Review changes” to continue; nothing is saved from this preview.</p>

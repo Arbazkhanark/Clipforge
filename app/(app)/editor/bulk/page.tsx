@@ -44,13 +44,13 @@ export default async function BulkPage(props: { searchParams?: Promise<Search> }
       const parsed = stored ? parseEditingSettings(stored.settings) : null;
       return { ...template, ...(parsed?.ok ? { settings: parsed.settings } : {}) };
     });
-    return { kind: "form" as const, videos, images: editor.logoChoices, templates, batchSize: plan.limits.batchSize, maxResolution: editor.maxResolution };
+    return { kind: "form" as const, videos, images: editor.logoChoices, previewAssets: editor.compositionChoices, templates, batchSize: plan.limits.batchSize, maxResolution: editor.maxResolution };
   });
   if (!result.ok) return <ErrorState error={result.error} />;
   return (
     <>
       <FlashMessage flash={parseFlash(search)} />
-      {result.data.kind === "draft" ? <BulkConfirmation draft={result.data.draft} /> : result.data.videos.length === 0 ? <main className="bulk-editor-page"><header className="bulk-editor-header"><a className="bulk-editor-back" href="/media">← Media library</a><p className="bulk-editor-eyebrow">CLIPFORGE STUDIO · BATCH EDIT</p><h1>Choose videos to edit</h1><p>Select videos from your Media Library first. Images cannot be edited here.</p></header><section className="bulk-no-templates"><strong>No eligible videos selected</strong><p><a href="/media">Open the Media Library</a>, select one or more of your active videos, then choose Bulk edit.</p></section></main> : <BulkForm videos={result.data.videos} images={result.data.images} templates={result.data.templates} batchSize={result.data.batchSize} maxResolution={result.data.maxResolution} />}
+      {result.data.kind === "draft" ? <BulkConfirmation draft={result.data.draft} /> : result.data.videos.length === 0 ? <main className="bulk-editor-page"><header className="bulk-editor-header"><a className="bulk-editor-back" href="/media">← Media library</a><p className="bulk-editor-eyebrow">CLIPFORGE STUDIO · BATCH EDIT</p><h1>Choose videos to edit</h1><p>Select videos from your Media Library first. Images cannot be edited here.</p></header><section className="bulk-no-templates"><strong>No eligible videos selected</strong><p><a href="/media">Open the Media Library</a>, select one or more of your active videos, then choose Bulk edit.</p></section></main> : <BulkForm videos={result.data.videos} images={result.data.images} previewAssets={result.data.previewAssets} templates={result.data.templates} batchSize={result.data.batchSize} maxResolution={result.data.maxResolution} />}
     </>
   );
 }

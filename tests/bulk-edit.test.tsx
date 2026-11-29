@@ -48,7 +48,7 @@ test("library: every video has an Edit video link and a checkbox; images have ne
 test("bulk form offers saved styles and makes trim copying an explicit choice", () => {
   const html = renderToStaticMarkup(<BulkForm videos={[card("v1", "video", "Clip")]} images={[card("logo", "image", "Brand")]} templates={[{ id: "style1", name: "Brand look", summary: "1:1, zoom 2, border", settings: { ...DEFAULT_EDITING_SETTINGS, aspect: "1:1", zoom: 2 } }]} batchSize={5} />);
   assert.ok(html.includes('name="styleTemplateId"') && html.includes("Brand look") && html.includes('name="copyTemplateTrim"'));
-  assert.ok(html.includes("trim ranges stay as they are"));
+  assert.ok(html.includes("Each video keeps its current trim range"));
   assert.ok(html.includes("bulk-editor-page") && html.includes("Videos selected") && html.includes("Review changes"));
   assert.ok(html.includes("Individual settings") && html.includes("Nothing changes yet"));
   assert.ok(html.includes("See your changes") && html.includes('id="bulk-preview-video"') && html.includes('aria-label="Source video preview"'));
@@ -105,7 +105,7 @@ test("patch: only ticked settings change, and a colour is not forced onto a blur
 
 test("bulk form accepts an owned saved style exclusively and makes trim copying explicit", () => {
   const selectedStyle = parseBulkForm((key) => ({ styleTemplateId: "style1", copyTemplateTrim: "yes" }[key]), (key) => key === "media" ? ["v1"] : []);
-  assert.deepEqual(selectedStyle, { ok: true, mediaIds: ["v1"], patch: {}, lines: [], styleTemplateId: "style1", copyTemplateTrim: true });
+  assert.deepEqual(selectedStyle, { ok: true, mediaIds: ["v1"], patch: {}, lines: [], styleTemplateId: "style1", copyTemplateTrim: true, useComposition: false });
   assert.equal(parseBulkForm((key) => ({ styleTemplateId: "style1" }[key]), (key) => key === "media" ? ["v1"] : []).ok, true);
   assert.equal(parseBulkForm((key) => ({ styleTemplateId: "style1" }[key]), (key) => key === "media" ? ["v1"] : ["zoom"]).ok, false);
   assert.equal(parseBulkForm((key) => ({ copyTemplateTrim: "yes" }[key]), (key) => key === "media" ? ["v1"] : ["aspect"]).ok, false);

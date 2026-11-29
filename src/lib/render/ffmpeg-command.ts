@@ -41,6 +41,8 @@ export interface RenderSettings {
   /** The border is drawn around the MAIN VIDEO itself, not around the whole canvas. */
   border: BorderSettings;
   logo?: LogoOverlaySettings;
+  /** Versioned durable media references. File paths are supplied separately by the trusted worker. */
+  layers?: { id: string; mediaId: string; name: string; kind: "video" | "image" | "gif"; role: "main" | "background" | "overlay" | "logo"; x: number; y: number; width: number; height: number; opacity: number; fit: "contain" | "cover"; aspectRatioLocked?: boolean; visible: boolean; locked: boolean; border: BorderSettings }[];
 }
 
 export interface SourceVideoInfo { width: number; height: number; durationSeconds: number; }
@@ -62,7 +64,7 @@ export function validateRenderSettings(settings: RenderSettings, source: SourceV
   if (settings.background.kind === "solid") { if (!HEX_COLOR.test(settings.background.colorHex)) problems.push("Background colour must look like #1A2B3C."); }
   else if (settings.background.kind === "blur") { if (settings.background.strength !== undefined && !inRange(settings.background.strength, 1, 40)) problems.push("Blur strength must be 1 to 40."); }
   else if (settings.background.kind !== "image") problems.push("Unsupported background.");
-  if (!inRange(settings.zoom, 1, 3)) problems.push("Zoom must be between 1 and 3.");
+  if (!inRange(settings.zoom, 0.1, 5)) problems.push("Zoom must be between 10% and 500%.");
   if (!inRange(settings.offsetX, -1, 1) || !inRange(settings.offsetY, -1, 1)) problems.push("Position offsets must be between -1 and 1.");
   if (!Number.isInteger(settings.border.thicknessPx) || !inRange(settings.border.thicknessPx, 0, 40)) problems.push("Border thickness must be a whole number from 0 to 40.");
   if (settings.border.thicknessPx > 0 && !HEX_COLOR.test(settings.border.colorHex)) problems.push("Border colour must look like #1A2B3C.");
@@ -71,6 +73,18 @@ export function validateRenderSettings(settings: RenderSettings, source: SourceV
     if (!inRange(l.widthFraction, 0.05, 0.5)) problems.push("Logo width must be 5% to 50% of the video.");
     if (!inRange(l.centerX, 0, 1) || !inRange(l.centerY, 0, 1)) problems.push("Logo position must be inside the video.");
     if (!inRange(l.opacity, 0.1, 1)) problems.push("Logo opacity must be 10% to 100%.");
+  }
+  if (settings.layers) {
+    if (settings.layers.length < 1 || settings.layers.length > 12 || settings.layers.filter((layer) => layer.role === "main").length !== 1) problems.push("Composition layer structure is invalid.");
+    if (settings.layers.some((layer) => layer.role === "main" && layer.kind !== "video")) problems.push("The main composition layer must be a video.");
+    const ids = new Set<string>();
+    for (const layer of settings.layers) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(layer.id) || ids.has(layer.id) || !/^[A-Za-z0-9_-]{1,64}$/.test(layer.mediaId)) problems.push("Composition layer identity is invalid.");
+      ids.add(layer.id);
+      if (!inRange(layer.x, 0, 1) || !inRange(layer.y, 0, 1) || !inRange(layer.width, 0.01, 2) || !inRange(layer.height, 0.01, 2) || !inRange(layer.opacity, 0, 1)) problems.push("Composition layer geometry is invalid.");
+      if (!Number.isInteger(layer.border.thicknessPx) || !inRange(layer.border.thicknessPx, 0, 40) || (layer.border.thicknessPx > 0 && !HEX_COLOR.test(layer.border.colorHex))) problems.push("Composition layer border is invalid.");
+      if (!(["video", "image", "gif"] as string[]).includes(layer.kind) || !(["main", "background", "overlay", "logo"] as string[]).includes(layer.role) || !(["contain", "cover"] as string[]).includes(layer.fit) || (layer.aspectRatioLocked !== undefined && typeof layer.aspectRatioLocked !== "boolean") || typeof layer.visible !== "boolean" || typeof layer.locked !== "boolean") problems.push("Composition layer options are invalid.");
+    }
   }
   if (!(source.width > 0 && source.height > 0 && source.durationSeconds > 0)) problems.push("Source video information is missing.");
   const trimStart = settings.trim?.startSeconds ?? 0;
@@ -131,12 +145,13 @@ export interface RenderPlan {
 }
 
 export function buildRenderArgs(args: {
-  inputPath: string; outputPath: string; logoPath?: string; backgroundImagePath?: string; source: SourceVideoInfo; settings: RenderSettings;
+  inputPath: string; outputPath: string; logoPath?: string; backgroundImagePath?: string; layerPaths?: Record<string, string>; source: SourceVideoInfo; settings: RenderSettings;
 }): RenderPlan {
-  const { inputPath, outputPath, logoPath, backgroundImagePath, source, settings } = args;
+  const { inputPath, outputPath, logoPath, backgroundImagePath, layerPaths = {}, source, settings } = args;
   const problems = validateRenderSettings(settings, source);
   if (settings.logo && !logoPath) problems.push("A logo file is needed when a logo overlay is set.");
   if (settings.background.kind === "image" && !backgroundImagePath) problems.push("A background image is needed when an image background is set.");
+  for (const layer of settings.layers ?? []) if (layer.visible && layer.role !== "main" && !layerPaths[layer.id]) problems.push(`A media file is needed for layer ${layer.name ?? layer.id}.`);
   if (problems.length > 0) throw new InvalidRenderSettingsError(problems);
 
   const layout = computeRenderLayout(settings, source);
@@ -149,6 +164,7 @@ export function buildRenderArgs(args: {
   let nextInputIndex = 1;
   const filters: string[] = [];
   const mainChain = `scale=${videoWidth}:${videoHeight}` + (border > 0 ? `,pad=${boxWidth}:${boxHeight}:${border}:${border}:color=0x${settings.border.colorHex.slice(1)}` : "");
+  let lastLabel = "composed";
 
   if (settings.background.kind === "solid") {
     inputs.push("-f", "lavfi", "-i", `color=c=0x${settings.background.colorHex.slice(1)}:s=${canvas.width}x${canvas.height}:r=30`);
@@ -172,7 +188,46 @@ export function buildRenderArgs(args: {
     );
   }
 
-  let lastLabel = "composed";
+  if (settings.layers) {
+    const baseLabel = "composition_base";
+    if (settings.background.kind === "solid") {
+      // The solid-color branch above already produced a legacy composition; use a fresh explicit base for layer mode.
+      filters.pop(); filters.pop();
+      filters.push(`[${nextInputIndex - 1}:v]null[${baseLabel}]`);
+    } else if (settings.background.kind === "image") {
+      filters.length = 0;
+      filters.push(`[1:v]scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=increase,crop=${canvas.width}:${canvas.height}[${baseLabel}]`);
+    } else {
+      filters.length = 0;
+      filters.push("[0:v]split=2[bgsrc][unused_main]");
+      const strength = Math.round(settings.background.strength ?? 20);
+      filters.push(`[bgsrc]scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=increase,crop=${canvas.width}:${canvas.height},boxblur=${strength}:2[${baseLabel}]`);
+    }
+    let last = baseLabel;
+    const ordered = settings.layers;
+    for (const layer of ordered) {
+      if (!layer.visible) continue;
+      const extraInput = layer.role === "main" ? 0 : nextInputIndex;
+      if (layer.role !== "main") {
+        const file = layerPaths[layer.id]!;
+        inputs.push(...(layer.kind === "image" ? ["-loop", "1", "-framerate", "30"] : ["-stream_loop", "-1"]), "-i", file);
+        nextInputIndex++;
+      }
+      const w = makeEven(canvas.width * layer.width), h = makeEven(canvas.height * layer.height), b = layer.border.thicknessPx;
+      const x = Math.round(canvas.width * layer.x - w / 2 - b), y = Math.round(canvas.height * layer.y - h / 2 - b);
+      const frame = `layer_${layer.id}`;
+      const fit = layer.fit === "cover"
+        ? `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`
+        : `format=rgba,scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
+      const sourceLabel = layer.role === "main" && settings.background.kind === "blur" ? "unused_main" : `${extraInput}:v`;
+      filters.push(`[${sourceLabel}]${fit},format=rgba${b > 0 ? `,pad=${w + 2 * b}:${h + 2 * b}:${b}:${b}:color=0x${layer.border.colorHex.slice(1)}` : ""},colorchannelmixer=aa=${layer.opacity.toFixed(3)}[${frame}]`);
+      const result = `composition_${layer.id}`;
+      filters.push(`[${last}][${frame}]overlay=${x}:${y}:shortest=1[${result}]`);
+      last = result;
+    }
+    lastLabel = last;
+  }
+
   if (settings.logo && logoPath) {
     const logo = settings.logo;
     const logoWidth = makeEven(canvas.width * logo.widthFraction);
@@ -185,6 +240,12 @@ export function buildRenderArgs(args: {
   }
   filters.push(`[${lastLabel}]format=yuv420p[vout]`);
 
+  const mainLayer = settings.layers?.find((layer) => layer.role === "main");
+  const plannedMain = mainLayer ? (() => {
+    const width = makeEven(canvas.width * mainLayer.width), height = makeEven(canvas.height * mainLayer.height), layerBorder = mainLayer.border.thicknessPx;
+    return { width: width + layerBorder * 2, height: height + layerBorder * 2, x: Math.round(canvas.width * mainLayer.x - width / 2 - layerBorder), y: Math.round(canvas.height * mainLayer.y - height / 2 - layerBorder) };
+  })() : { width: boxWidth, height: boxHeight, x: boxX, y: boxY };
+
   const ffmpegArgs = [
     "-hide_banner", "-nostdin", "-y", ...inputs,
     "-filter_complex", filters.join(";"),
@@ -196,7 +257,7 @@ export function buildRenderArgs(args: {
     "-progress", "pipe:1", "-nostats",
     outputPath,
   ];
-  return { canvas, mainVideo: { width: boxWidth, height: boxHeight, x: boxX, y: boxY }, args: ffmpegArgs };
+  return { canvas, mainVideo: plannedMain, args: ffmpegArgs };
 }
 
 /**

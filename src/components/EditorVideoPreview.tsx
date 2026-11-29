@@ -1,12 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { computePreviewLayout, editorCandidateFromFields, parseEditingSettings, trimDurationProblems, type EditingSettings } from "../lib/domain/editing-settings.ts";
+import { computePreviewLayout, editorCandidateFromFields, parseEditingSettings, resizeCompositionLayer, trimDurationProblems, type EditingSettings } from "../lib/domain/editing-settings.ts";
 import { clampEditorOffset, clampEditorZoom, formatEditorZoomPercent, panEditorCamera, pinchEditorZoom, resetEditorCamera, stepEditorZoom, wheelEditorZoom, type EditorCamera } from "../lib/domain/editor-gestures.ts";
 import type { MaxResolution } from "../lib/render/ffmpeg-command.ts";
 import { LogoDragger } from "./LogoDragger.tsx";
+import type { CompositionLayer } from "../lib/domain/editing-settings.ts";
 
-export interface EditorPreviewImage { id: string; url: string; width: number | null; height: number | null; }
+export interface EditorPreviewImage { id: string; url: string; width: number | null; height: number | null; kind?: "video" | "image"; mimeType?: string | null; }
 
 function formCamera(form: HTMLFormElement, fallback: EditorCamera): EditorCamera {
   const value = (name: string, current: number) => {
@@ -18,12 +19,50 @@ function formCamera(form: HTMLFormElement, fallback: EditorCamera): EditorCamera
 }
 
 function writeFormCamera(form: HTMLFormElement, camera: EditorCamera): void {
-  const values: Record<string, number> = { zoom: clampEditorZoom(camera.zoom), offsetX: clampEditorOffset(camera.offsetX), offsetY: clampEditorOffset(camera.offsetY) };
+  const values: EditorCamera = { zoom: clampEditorZoom(camera.zoom), offsetX: clampEditorOffset(camera.offsetX), offsetY: clampEditorOffset(camera.offsetY) };
+  const previous = formCamera(form, camera);
+  if (!applyLayerCamera(form, previous, values)) return;
   for (const [name, value] of Object.entries(values)) {
     const field = form.elements.namedItem(name);
     if (field instanceof HTMLInputElement) field.value = String(value);
   }
   form.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function readLayers(form: HTMLFormElement): CompositionLayer[] | null {
+  const field = form.elements.namedItem("layers");
+  if (!(field instanceof HTMLInputElement)) return null;
+  try { const parsed: unknown = JSON.parse(field.value); return Array.isArray(parsed) ? parsed as CompositionLayer[] : null; } catch { return null; }
+}
+
+function writeLayers(form: HTMLFormElement, layers: CompositionLayer[]): void {
+  const field = form.elements.namedItem("layers");
+  if (!(field instanceof HTMLInputElement)) return;
+  field.value = JSON.stringify(layers);
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+/** Camera controls act on the selected layer when composition mode is active. */
+function applyLayerCamera(form: HTMLFormElement, previous: EditorCamera, next: EditorCamera, fit = false): boolean {
+  const layers = readLayers(form);
+  if (!layers) return true;
+  const selectedField = form.elements.namedItem("selectedLayer");
+  const selectedId = selectedField instanceof HTMLInputElement ? selectedField.value : "";
+  const selected = layers.find((layer) => layer.id === selectedId) ?? layers.find((layer) => layer.role === "main");
+  if (!selected || selected.locked) return false;
+  const scale = next.zoom / Math.max(0.1, previous.zoom);
+  const updated = layers.map((layer) => layer.id !== selected.id ? layer : fit
+    ? { ...layer, x: 0.5, y: 0.5, width: 1, height: 1, fit: "contain" as const }
+    : {
+      ...layer,
+      x: Math.max(0, Math.min(1, layer.x + (next.offsetX - previous.offsetX) / 2)),
+      y: Math.max(0, Math.min(1, layer.y + (next.offsetY - previous.offsetY) / 2)),
+      width: Math.max(0.01, Math.min(2, layer.width * scale)),
+      height: Math.max(0.01, Math.min(2, layer.height * scale)),
+    });
+  writeLayers(form, updated);
+  return true;
 }
 
 export function EditorVideoPreview({
@@ -119,7 +158,10 @@ export function EditorVideoPreview({
     type Point = { x: number; y: number };
     type Gesture = { mode: "pan" | "pinch"; camera: EditorCamera; startPoint: Point; startMidpoint: Point; startDistance: number };
     const pointers = new Map<number, Point>();
+    let previousControlCamera = formCamera(form, initialSettings);
     let gesture: Gesture | null = null;
+    let layerDrag: { id: string; pointerId: number; startX: number; startY: number; x: number; y: number } | null = null;
+    let layerResize: { id: string; pointerId: number; startX: number; startY: number; width: number; height: number; aspectRatioLocked?: boolean } | null = null;
     let gestureStarted = false;
     const announceStart = () => { if (!gestureStarted) { form.dispatchEvent(new Event("clipforge:gesturestart")); gestureStarted = true; } };
     const announceEnd = () => { if (gestureStarted) form.dispatchEvent(new Event("clipforge:gestureend")); gestureStarted = false; };
@@ -129,6 +171,28 @@ export function EditorVideoPreview({
     const excludedTarget = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest("[data-logo-handle]"));
     const onPointerDown = (event: PointerEvent) => {
       if (excludedTarget(event.target) || (event.pointerType === "mouse" && event.button !== 0)) return;
+      const resizeHandle = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("[data-composition-resize]") : null;
+      const resizeId = resizeHandle?.dataset["compositionResize"];
+      const resizeLayer = resizeId ? readLayers(form)?.find((item) => item.id === resizeId) : undefined;
+      if (resizeLayer && !resizeLayer.locked) {
+        event.preventDefault();
+        try { stage.setPointerCapture(event.pointerId); } catch { /* detached canvas */ }
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        layerResize = { id: resizeLayer.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, width: resizeLayer.width, height: resizeLayer.height, aspectRatioLocked: resizeLayer.aspectRatioLocked };
+        announceStart();
+        return;
+      }
+      const target = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-composition-layer]") : null;
+      const layerId = target?.dataset["compositionLayer"];
+      const layer = layerId ? readLayers(form)?.find((item) => item.id === layerId) : undefined;
+      if (layer && !layer.locked) {
+        event.preventDefault();
+        try { stage.setPointerCapture(event.pointerId); } catch { /* detached canvas */ }
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        layerDrag = { id: layer.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, x: layer.x, y: layer.y };
+        announceStart();
+        return;
+      }
       event.preventDefault();
       try { stage.setPointerCapture(event.pointerId); } catch { /* A detached preview cannot capture; it is removed with its listeners. */ }
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -139,6 +203,25 @@ export function EditorVideoPreview({
       announceStart();
     };
     const onPointerMove = (event: PointerEvent) => {
+      if (layerResize?.pointerId === event.pointerId) {
+        event.preventDefault();
+        const current = readLayers(form);
+        if (!current) return;
+        const width = Math.max(0.01, Math.min(2, layerResize.width + (event.clientX - layerResize.startX) / Math.max(1, stage.clientWidth)));
+        const height = Math.max(0.01, Math.min(2, layerResize.height + (event.clientY - layerResize.startY) / Math.max(1, stage.clientHeight)));
+        const size = resizeCompositionLayer(layerResize, { width, height });
+        writeLayers(form, current.map((item) => item.id === layerResize!.id ? { ...item, ...size } : item));
+        return;
+      }
+      if (layerDrag?.pointerId === event.pointerId) {
+        event.preventDefault();
+        const current = readLayers(form);
+        if (!current) return;
+        const x = Math.max(0, Math.min(1, layerDrag.x + (event.clientX - layerDrag.startX) / Math.max(1, stage.clientWidth)));
+        const y = Math.max(0, Math.min(1, layerDrag.y + (event.clientY - layerDrag.startY) / Math.max(1, stage.clientHeight)));
+        writeLayers(form, current.map((item) => item.id === layerDrag!.id ? { ...item, x, y } : item));
+        return;
+      }
       if (!pointers.has(event.pointerId) || !gesture) return;
       event.preventDefault(); pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       const pair = twoPoints();
@@ -157,6 +240,8 @@ export function EditorVideoPreview({
     const onPointerEnd = (event: PointerEvent) => {
       if (!pointers.delete(event.pointerId)) return;
       if (stage.hasPointerCapture(event.pointerId)) stage.releasePointerCapture(event.pointerId);
+      if (layerResize?.pointerId === event.pointerId) { layerResize = null; gesture = null; announceEnd(); return; }
+      if (layerDrag?.pointerId === event.pointerId) { layerDrag = null; gesture = null; announceEnd(); return; }
       if (pointers.size === 0) { gesture = null; announceEnd(); return; }
       const point = pointers.values().next().value as Point | undefined;
       if (point) gesture = { mode: "pan", camera: formCamera(form, settings), startPoint: point, startMidpoint: point, startDistance: 0 };
@@ -174,8 +259,29 @@ export function EditorVideoPreview({
       const camera = formCamera(form, settings);
       const action = target.dataset["zoomAction"];
       if (action === "reset") writeFormCamera(form, resetEditorCamera());
+      else if (action === "fit") {
+        const current = formCamera(form, settings);
+        const fitCamera = resetEditorCamera();
+        if (!applyLayerCamera(form, current, fitCamera, true)) return;
+        for (const [name, value] of Object.entries(fitCamera)) {
+          const field = form.elements.namedItem(name);
+          if (field instanceof HTMLInputElement) field.value = String(value);
+        }
+        form.dispatchEvent(new Event("input", { bubbles: true }));
+      }
       else if (action === "in") writeFormCamera(form, { ...camera, zoom: stepEditorZoom(camera.zoom, 1) });
       else if (action === "out") writeFormCamera(form, { ...camera, zoom: stepEditorZoom(camera.zoom, -1) });
+    };
+    const onCameraControl = (event: Event) => {
+      const target = event.target;
+      if (target === form) { previousControlCamera = formCamera(form, previousControlCamera); return; }
+      if (!(target instanceof HTMLInputElement) || !["zoom", "offsetX", "offsetY"].includes(target.name)) return;
+      const next = formCamera(form, previousControlCamera);
+      if (!applyLayerCamera(form, previousControlCamera, next)) {
+        target.value = String(previousControlCamera[target.name as keyof EditorCamera]);
+        return;
+      }
+      previousControlCamera = next;
     };
     stage.addEventListener("pointerdown", onPointerDown);
     stage.addEventListener("pointermove", onPointerMove);
@@ -183,10 +289,13 @@ export function EditorVideoPreview({
     stage.addEventListener("pointercancel", onPointerEnd);
     stage.addEventListener("wheel", onWheel, { passive: false });
     form.addEventListener("click", onZoomClick);
+    form.addEventListener("input", onCameraControl);
+    form.addEventListener("change", onCameraControl);
     return () => {
       stage.removeEventListener("pointerdown", onPointerDown); stage.removeEventListener("pointermove", onPointerMove);
       stage.removeEventListener("pointerup", onPointerEnd); stage.removeEventListener("pointercancel", onPointerEnd);
-      stage.removeEventListener("wheel", onWheel); form.removeEventListener("click", onZoomClick); announceEnd();
+      stage.removeEventListener("wheel", onWheel); form.removeEventListener("click", onZoomClick);
+      form.removeEventListener("input", onCameraControl); form.removeEventListener("change", onCameraControl); announceEnd();
     };
   }, [stageElement, formId]);
 
@@ -221,7 +330,7 @@ export function EditorVideoPreview({
         {settings.background.kind === "blur" && <video ref={setBackgroundVideoElement} src={videoUrl} muted playsInline autoPlay loop aria-hidden="true" style={{ position: "absolute", inset: "-5%", width: "110%", height: "110%", objectFit: "cover", filter: `blur(${settings.background.strength * displayScale}px)`, opacity: 0.55, zIndex: 1 }} />}
         {settings.background.kind === "image" && backgroundInfo && <img src={backgroundInfo.url} alt="" aria-hidden="true" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", zIndex: 1 }} />}
         {settings.background.kind === "image" && !backgroundInfo && <div role="status" style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", zIndex: 1 }}>Choose an available background image.</div>}
-        <video
+        {!settings.layers && <video
           ref={setVideoElement} src={videoUrl} controls={false} playsInline preload="metadata" aria-label="Source video preview"
           style={videoStyle}
           onLoadStart={() => { setLoading(true); setPlaybackError(""); }}
@@ -236,7 +345,36 @@ export function EditorVideoPreview({
           onSeeking={(event: { currentTarget: HTMLVideoElement }) => { const video = event.currentTarget; if (invalidRange) { video.pause(); return; } if (video.currentTime < trimStart) video.currentTime = trimStart; else if (video.currentTime >= trimEnd) video.currentTime = trimStart; }}
           onPlay={(event: { currentTarget: HTMLVideoElement }) => { const video = event.currentTarget; setIsPlaying(true); if (invalidRange) { video.pause(); return; } if (video.currentTime < trimStart || video.currentTime >= trimEnd) video.currentTime = trimStart; void backgroundVideoElement?.play().catch(() => undefined); }}
           onPause={() => { setIsPlaying(false); backgroundVideoElement?.pause(); }}
-        />
+        />}
+        {settings.layers?.map((layer, index) => {
+          if (!layer.visible) return null;
+          const asset = layer.role === "main" ? undefined : imageById.get(layer.mediaId);
+          if (layer.role !== "main" && !asset) return null;
+          const style = {
+            position: "absolute" as const,
+            left: `${layer.x * 100}%`, top: `${layer.y * 100}%`,
+            // FFmpeg adds each layer's border outside its configured content size.
+            // Grow the preview frame by the same output-pixel amount so the content
+            // and outer edges stay aligned with the exported composition.
+            width: `${((layer.width * layout.canvas.width + layer.border.thicknessPx * 2) / layout.canvas.width) * 100}%`,
+            height: `${((layer.height * layout.canvas.height + layer.border.thicknessPx * 2) / layout.canvas.height) * 100}%`,
+            transform: "translate(-50%, -50%)", zIndex: index + 2,
+            cursor: layer.locked ? "default" : "move", touchAction: "none" as const,
+          };
+          const layerProps = { "data-composition-layer": layer.id, "aria-label": layer.name };
+          const mediaStyle = { width: "100%", height: "100%", objectFit: layer.fit as "contain" | "cover", opacity: layer.opacity, boxSizing: "border-box" as const,
+            border: layer.border.thicknessPx > 0 ? `${Math.max(1, layer.border.thicknessPx * displayScale)}px solid ${layer.border.colorHex}` : undefined, pointerEvents: "none" as const };
+          const resizeHandle = !layer.locked ? <button type="button" data-composition-resize={layer.id} aria-label={`Resize ${layer.name}`} style={{ position: "absolute", right: 0, bottom: 0, width: 22, height: 22, minWidth: 22, minHeight: 22, padding: 0, border: "1px solid white", borderRadius: 4, background: "var(--ed-accent, #c74420)", cursor: "nwse-resize", touchAction: "none", zIndex: 2 }} /> : null;
+          if (layer.role === "main") return <div key={layer.id} {...layerProps} style={style}><video aria-label="Source video preview" ref={setVideoElement} src={videoUrl} controls={false} playsInline preload="metadata" style={mediaStyle}
+            onLoadStart={() => { setLoading(true); setPlaybackError(""); }}
+            onLoadedMetadata={(event: { currentTarget: HTMLVideoElement }) => { const video = event.currentTarget; const duration = Number.isFinite(video.duration) ? video.duration : null; setActualDuration(duration); if (duration !== null) { const problems = trimDurationProblems(settings.trim, duration); setInvalidRange(problems.length > 0); setRangeMessage(problems[0] ?? ""); } const start = settings.trim.startSeconds; if (Number.isFinite(video.duration) && start < video.duration) video.currentTime = start; }}
+            onLoadedData={() => setLoading(false)} onError={() => { setLoading(false); setPlaybackError("The source video could not be loaded. Check that it is still available and try again."); }}
+            onTimeUpdate={(event: { currentTarget: HTMLVideoElement }) => { const video = event.currentTarget; setPlaybackTime(video.currentTime); const background = backgroundVideoElement; if (background && Math.abs(background.currentTime - video.currentTime) > 0.4) background.currentTime = video.currentTime; if (!invalidRange && video.currentTime >= trimEnd) { video.pause(); video.currentTime = trimStart; } }}
+            onSeeking={(event: { currentTarget: HTMLVideoElement }) => { const video = event.currentTarget; if (invalidRange) { video.pause(); return; } if (video.currentTime < trimStart) video.currentTime = trimStart; else if (video.currentTime >= trimEnd) video.currentTime = trimStart; }}
+            onPlay={(event: { currentTarget: HTMLVideoElement }) => { const video = event.currentTarget; setIsPlaying(true); if (invalidRange) { video.pause(); return; } if (video.currentTime < trimStart || video.currentTime >= trimEnd) video.currentTime = trimStart; void backgroundVideoElement?.play().catch(() => undefined); }} onPause={() => { setIsPlaying(false); backgroundVideoElement?.pause(); }} />{resizeHandle}</div>;
+          if (layer.kind === "video") return <div key={layer.id} {...layerProps} style={style}><video src={asset!.url} muted playsInline autoPlay loop preload="metadata" style={mediaStyle} />{resizeHandle}</div>;
+          return <div key={layer.id} {...layerProps} style={style}><img src={asset!.url} alt="" style={mediaStyle} />{resizeHandle}</div>;
+        })}
         {layout.logo && logoUrl && logoStyle && <img src={logoUrl} alt="" aria-hidden="true" style={logoStyle} />}
         {layout.logo && settings.logo && (
           <svg id="editor-preview" viewBox={`0 0 ${layout.canvas.width} ${layout.canvas.height}`} aria-hidden="true" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", zIndex: 5, overflow: "hidden" }}>

@@ -16,15 +16,15 @@ import { requireUser, type MediaStorageDestination, type RequestContext } from "
 import { readCollectionListQuery, readCollectionVideoQuery, readMediaListQuery, type CollectionSort, type MediaListQuery } from "./library-query.ts";
 import { notFound } from "./errors.ts";
 import { describeStorage, type StorageDescription } from "./storage/media-storage.ts";
-import { computePreviewLayout, DEFAULT_EDITING_SETTINGS, isReservedTemplateName, parseEditingSettings, parseEditorQuery, toRenderSettings, trimDurationProblems, videoSettingsName, type EditingSettings, type PreviewLayout } from "../lib/domain/editing-settings.ts";
+import { compositionLayersForSource, computePreviewLayout, DEFAULT_EDITING_SETTINGS, isReservedTemplateName, parseEditingSettings, parseEditorQuery, toRenderSettings, trimDurationProblems, videoSettingsName, type EditingSettings, type PreviewLayout } from "../lib/domain/editing-settings.ts";
 import type { MaxResolution } from "../lib/render/ffmpeg-command.ts";
 import { buildPreflightReport } from "./preflight-service.ts";
 import { localDateKey, localDateOf } from "../lib/domain/schedule.ts";
 import type { CycleRecord, MediaVerificationState, Repository, RenderOutputRecord } from "./repository.ts";
 import { hashExportSettings } from "../lib/render/render-limits.ts";
 
-export interface MediaCard { id: string; title: string; kind: "video" | "image"; sizeBytes: number; durationMs: number | null; status: MediaAsset["status"]; /** "incomplete" until the verification job completes all mandatory checks. */ validation: "verified" | "incomplete" | "unknown"; hasThumbnail: boolean; width: number | null; height: number | null; createdAt?: Date | null; verification?: MediaVerificationState; collectionMemberships?: { id: string; name: string }[]; matchingTemplateName?: string | null; hasSavedEditorSettings?: boolean; templateDetailsAvailable?: boolean; renderedPreviewId?: string | null; canPlayPreview?: boolean; }
-const toMediaCard = (m: MediaAsset): MediaCard => ({ id: m.id, title: m.title ?? "Untitled", kind: m.kind ?? "video", sizeBytes: m.sizeBytes, durationMs: m.durationMs ?? null, status: m.status, validation: m.validation ?? "unknown", hasThumbnail: m.hasThumbnail === true, width: m.width ?? null, height: m.height ?? null, createdAt: m.createdAt ?? null });
+export interface MediaCard { id: string; title: string; kind: "video" | "image"; mimeType?: string | null; sizeBytes: number; durationMs: number | null; status: MediaAsset["status"]; /** "incomplete" until the verification job completes all mandatory checks. */ validation: "verified" | "incomplete" | "unknown"; hasThumbnail: boolean; width: number | null; height: number | null; createdAt?: Date | null; verification?: MediaVerificationState; collectionMemberships?: { id: string; name: string }[]; matchingTemplateName?: string | null; hasSavedEditorSettings?: boolean; templateDetailsAvailable?: boolean; renderedPreviewId?: string | null; canPlayPreview?: boolean; }
+const toMediaCard = (m: MediaAsset): MediaCard => ({ id: m.id, title: m.title ?? "Untitled", kind: m.kind ?? "video", mimeType: m.mimeType ?? null, sizeBytes: m.sizeBytes, durationMs: m.durationMs ?? null, status: m.status, validation: m.validation ?? "unknown", hasThumbnail: m.hasThumbnail === true, width: m.width ?? null, height: m.height ?? null, createdAt: m.createdAt ?? null });
 
 export interface UsageLine { used: number; limit: number; }
 export interface DashboardData {
@@ -529,6 +529,7 @@ export interface EditorPageData {
   source: MediaCard | null;
   videoChoices: MediaCard[];
   logoChoices: MediaCard[];
+  compositionChoices: MediaCard[];
   settings: EditingSettings;
   problems: string[];
   layout: PreviewLayout | null;
@@ -608,9 +609,25 @@ export async function getEditorPageData(ctx: RequestContext, input: { mediaId: s
   const userId = requireUser(ctx);
   const planId = await ctx.repo.getPlanIdForUser(userId, ctx.now);
   const plan = getPlan(planId);
-  const [storedTemplates, videos, images] = await Promise.all([ctx.repo.listTemplatesForOwner(userId), ctx.repo.listMediaForOwner(userId, { limit: 12, offset: 0, kind: "video" }), ctx.repo.listMediaForOwner(userId, { limit: 50, offset: 0, kind: "image" })]);
+  const [storedTemplates, videos, images] = await Promise.all([ctx.repo.listTemplatesForOwner(userId), ctx.repo.listMediaForOwner(userId, { limit: 50, offset: 0, kind: "video" }), ctx.repo.listMediaForOwner(userId, { limit: 50, offset: 0, kind: "image" })]);
   const templates = storedTemplates.filter((template) => !isReservedTemplateName(template.name));
-  const common = { videoChoices: videos.items.map(toMediaCard), logoChoices: images.items.map(toMediaCard), templates: templates.map((t) => ({ id: t.id, name: t.name, summary: describeSettings(t.settings) })), templateLimit: plan.limits.templates, maxResolution: plan.features.maxResolution, exports: await verifiedExports(ctx, userId), job: await jobFor(ctx, userId, typeof input.search?.["job"] === "string" ? input.search["job"] : undefined, input.mediaId) };
+  const compositionChoices: MediaAsset[] = [...videos.items, ...images.items];
+  const includeOwnedActiveAssets = async (ids: Iterable<string>) => {
+    const known = new Set(compositionChoices.map((item) => item.id));
+    const rows = await Promise.all([...new Set(ids)].filter((id) => !known.has(id)).map((id) => ctx.repo.getMedia(id)));
+    for (const asset of rows) if (asset && asset.ownerId === userId && asset.status === "active" && !known.has(asset.id)) {
+      compositionChoices.push(asset); known.add(asset.id);
+    }
+  };
+  const templateAssetIds = templates.flatMap((template) => {
+    const parsed = parseEditingSettings(template.settings);
+    if (!parsed.ok) return [];
+    const settings = parsed.settings;
+    return [settings.logo?.mediaId, settings.background.kind === "image" ? settings.background.mediaId : undefined, ...(settings.layers ?? []).filter((layer) => layer.role !== "main").map((layer) => layer.mediaId)].filter((id): id is string => Boolean(id));
+  });
+  await includeOwnedActiveAssets(templateAssetIds);
+  const choicesForImages = () => compositionChoices.filter((item) => (item.kind ?? "video") === "image").map(toMediaCard);
+  const common = { videoChoices: videos.items.map(toMediaCard), logoChoices: choicesForImages(), compositionChoices: compositionChoices.map(toMediaCard), templates: templates.map((t) => ({ id: t.id, name: t.name, summary: describeSettings(t.settings) })), templateLimit: plan.limits.templates, maxResolution: plan.features.maxResolution, exports: await verifiedExports(ctx, userId), job: await jobFor(ctx, userId, typeof input.search?.["job"] === "string" ? input.search["job"] : undefined, input.mediaId) };
   if (!input.mediaId) return { ...common, source: null, settings: parseEditorQuery(undefined).settings, settingsSource: "saved" as const, problems: [], layout: null, assumedSourceSize: false, logoAspect: 1 };
 
   const media = await ctx.repo.getMedia(input.mediaId);
@@ -620,24 +637,50 @@ export async function getEditorPageData(ctx: RequestContext, input: { mediaId: s
   const savedParsed = savedRow ? parseEditingSettings(savedRow.settings) : { ok: true as const, settings: parseEditorQuery(undefined).settings };
   const savedSettings = savedParsed.ok ? savedParsed.settings : parseEditorQuery(undefined).settings;
   const templateId = typeof input.search?.["template"] === "string" ? input.search["template"] : undefined;
-  const previewKeys = ["aspect", "zoom", "offsetX", "offsetY", "trimStart", "trimEnd", "bg", "bgColor", "bgImage", "blur", "borderPx", "borderColor", "logoMedia", "logoWidth", "logoX", "logoY", "logoOpacity"];
+  const previewKeys = ["aspect", "zoom", "offsetX", "offsetY", "trimStart", "trimEnd", "bg", "bgColor", "bgImage", "blur", "borderPx", "borderColor", "logoMedia", "logoWidth", "logoX", "logoY", "logoOpacity", "layers"];
   const previewing = previewKeys.some((key) => typeof input.search?.[key] === "string");
-  const fromTemplate = templateId && !previewing ? templates.find((t) => t.id === templateId)?.settings : undefined;
-  const parsed = fromTemplate ? { settings: fromTemplate, problems: [] as string[] } : previewing ? parseEditorQuery(input.search) : { settings: savedSettings, problems: savedParsed.ok ? [] : ["Saved settings could not be read, so the defaults are shown."] };
-  const settingsSource = fromTemplate ? "template" as const : previewing ? "preview" as const : "saved" as const;
-  let { settings } = parsed; const problems = [...parsed.problems];
+  const templateCandidate = templateId && !previewing ? templates.find((t) => t.id === templateId)?.settings : undefined;
+  const templateParsed = templateCandidate === undefined ? undefined : parseEditingSettings(templateCandidate);
+  const parsed = templateParsed
+    ? templateParsed.ok ? { settings: templateParsed.settings, problems: [] as string[] } : { settings: parseEditorQuery(undefined).settings, problems: ["This template could not be read, so the default composition is shown."] }
+    : previewing ? parseEditorQuery(input.search) : { settings: savedSettings, problems: savedParsed.ok ? [] : ["Saved settings could not be read, so the defaults are shown."] };
+  const settingsSource = templateParsed?.ok ? "template" as const : previewing ? "preview" as const : "saved" as const;
+  let { settings } = parsed;
+  if (settings.layers) settings = { ...settings, layers: settings.layers.map((layer) => layer.role === "main" ? { ...layer, mediaId: media.id } : layer) };
+  else settings = { ...settings, layers: compositionLayersForSource(settings, { id: media.id, title: media.title ?? "Main video", width: media.width ?? null, height: media.height ?? null }) };
+  const problems = [...parsed.problems];
   if (typeof media.durationMs === "number" && media.durationMs > 0) {
     const trimProblems = trimDurationProblems(settings.trim, media.durationMs / 1000);
     if (trimProblems.length > 0) { problems.push(...trimProblems); settings = { ...settings, trim: DEFAULT_EDITING_SETTINGS.trim }; }
   }
+  const referencedIds = new Set<string>([
+    ...(settings.logo ? [settings.logo.mediaId] : []),
+    ...(settings.background.kind === "image" ? [settings.background.mediaId] : []),
+    ...(settings.layers ?? []).filter((layer) => layer.role !== "main").map((layer) => layer.mediaId),
+  ]);
+  await includeOwnedActiveAssets(referencedIds);
+  const safeReferenced = new Map(compositionChoices.filter((asset) => referencedIds.has(asset.id)).map((asset) => [asset.id, asset] as const));
+  common.logoChoices = choicesForImages();
+  common.compositionChoices = compositionChoices.map(toMediaCard);
+
   let logoAspect = 1;
   if (settings.logo) {
-    const logo = images.items.find((m) => m.id === settings.logo!.mediaId);
-    if (!logo) { problems.push("The logo must be one of your own images; it was removed from the preview."); settings = { ...settings, logo: null }; }
+    const logo = safeReferenced.get(settings.logo.mediaId);
+    if (!logo || (logo.kind ?? "video") !== "image") { problems.push("The logo must be one of your own active images; it was removed from the preview."); settings = { ...settings, logo: null }; }
     else if (logo.width && logo.height) logoAspect = logo.width / logo.height;
   }
+  if (settings.layers) {
+    const retainedLayers = settings.layers.filter((layer) => {
+      if (layer.role === "main") return true;
+      const asset = safeReferenced.get(layer.mediaId);
+      const actualKind = asset?.mimeType === "image/gif" ? "gif" : asset?.kind ?? "video";
+      return asset !== undefined && actualKind === layer.kind;
+    });
+    if (retainedLayers.length !== settings.layers.length) problems.push("A composition layer references an unavailable or incompatible asset and was removed from the preview.");
+    settings = { ...settings, layers: retainedLayers };
+  }
   const background = settings.background;
-  if (background.kind === "image" && !images.items.some((m) => m.id === background.mediaId)) {
+  if (background.kind === "image" && (!safeReferenced.has(background.mediaId) || (safeReferenced.get(background.mediaId)?.kind ?? "video") !== "image")) {
     problems.push("The background image must be one of your own images; it was removed from the preview.");
     settings = { ...settings, background: { kind: "blur", strength: 20 } };
   }

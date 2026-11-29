@@ -11,7 +11,7 @@ import { RenderBatchGallery, type RenderBatchGalleryItem } from "./RenderBatchGa
 const ASPECT_LABELS: Record<(typeof ASPECT_RATIOS)[number], string> = { "9:16": "9:16", "4:5": "4:5", "1:1": "1:1", "16:9": "16:9", original: "Original" };
 const bulkSelectionHref = (mediaIds: string[]) => `/editor/bulk?${mediaIds.map((id) => `media=${encodeURIComponent(id)}`).join("&")}`;
 
-export function BulkForm({ videos, images, templates, batchSize, maxResolution = "1080p" }: { videos: (MediaCard & { settings?: EditingSettings })[]; images: MediaCard[]; templates: { id: string; name: string; summary: string; settings?: EditingSettings }[]; batchSize: number; maxResolution?: MaxResolution }) {
+export function BulkForm({ videos, images, previewAssets = images, templates, batchSize, maxResolution = "1080p" }: { videos: (MediaCard & { settings?: EditingSettings })[]; images: MediaCard[]; previewAssets?: MediaCard[]; templates: { id: string; name: string; summary: string; settings?: EditingSettings }[]; batchSize: number; maxResolution?: MaxResolution }) {
   return (
     <main className="bulk-editor-page">
       <header className="bulk-editor-header">
@@ -32,13 +32,13 @@ export function BulkForm({ videos, images, templates, batchSize, maxResolution =
 
       <form id="bulk-edit-form" method="post" action="/api/forms/bulk-review" className="bulk-edit-form">
         {videos.map((video) => <input key={video.id} type="hidden" name="media" value={video.id} />)}
-        <BulkLivePreview videos={videos} images={images} templates={templates} maxResolution={maxResolution} formId="bulk-edit-form" />
+        <BulkLivePreview videos={videos} images={previewAssets} templates={templates} maxResolution={maxResolution} formId="bulk-edit-form" />
         <section className="bulk-template-panel" aria-labelledby="bulk-template-heading">
           <div className="bulk-section-heading">
             <span className="bulk-step">02</span>
             <div><h2 id="bulk-template-heading">Choose a saved template</h2><p>Use the same look across every selected video.</p></div>
           </div>
-          {templates.length === 0 ? <div className="bulk-no-templates"><strong>No templates yet</strong><p>Create one in the <a href="/editor">video editor</a>, then return here. You can also continue with individual settings below.</p></div> : <div className="bulk-template-choice"><label htmlFor="bulk-style-template">Template</label><select id="bulk-style-template" name="styleTemplateId" defaultValue=""><option value="">Choose a template…</option>{templates.map((template) => <option key={template.id} value={template.id}>{template.name} — {template.summary}</option>)}</select><p>Applies the saved visual settings to {videos.length} selected video{videos.length === 1 ? "" : "s"}. Individual trim ranges stay as they are unless you opt in below.</p><label className="bulk-trim-option"><input type="checkbox" name="copyTemplateTrim" value="yes" /> Also copy the template&apos;s trim range</label></div>}
+          {templates.length === 0 ? <div className="bulk-no-templates"><strong>No templates yet</strong><p>Create one in the <a href="/editor">video editor</a>, then return here. You can also continue with individual settings below.</p></div> : <div className="bulk-template-choice"><label htmlFor="bulk-style-template">Template</label><select id="bulk-style-template" name="styleTemplateId" defaultValue=""><option value="">Choose a template…</option>{templates.map((template) => <option key={template.id} value={template.id}>{template.name} — {template.summary}</option>)}</select><p>Applies saved visual settings to {videos.length} selected video{videos.length === 1 ? "" : "s"}. Choose whether to replace each video&apos;s layer stack.</p><label className="bulk-trim-option"><input type="checkbox" name="use" value="composition" defaultChecked /> Apply template layers, backgrounds and branding</label><label className="bulk-trim-option"><input type="checkbox" name="copyTemplateTrim" value="yes" /> Also copy the template&apos;s trim range</label><p className="bulk-trim-guidance">Each video keeps its current trim range unless you choose to copy the template&apos;s range.</p></div>}
         </section>
 
         <details className="bulk-advanced-settings">
@@ -53,7 +53,7 @@ export function BulkForm({ videos, images, templates, batchSize, maxResolution =
           <p><label><input type="checkbox" name="use" value="bgColor" /> Solid colour</label><br /><input type="color" name="bgColor" defaultValue="#000000" /></p>
           <p><label><input type="checkbox" name="use" value="bgImage" /> Background image</label><br /><select name="bgImage"><option value="">Choose an image</option>{images.map((image) => <option key={image.id} value={image.id}>{image.title}</option>)}</select></p>
           <p><label><input type="checkbox" name="use" value="blur" /> Blur strength</label><br /><input type="number" name="blur" min={1} max={40} defaultValue={20} /></p>
-          <p><label><input type="checkbox" name="use" value="zoom" /> Zoom</label><br /><input type="number" name="zoom" min={1} max={3} step={0.05} defaultValue={1} /></p>
+          <p><label><input type="checkbox" name="use" value="zoom" /> Zoom</label><br /><input type="number" name="zoom" min={0.1} max={5} step={0.05} defaultValue={1} /></p>
           <p><label><input type="checkbox" name="use" value="offsetX" /> Horizontal position</label><br /><input type="number" name="offsetX" min={-1} max={1} step={0.05} defaultValue={0} /></p>
           <p><label><input type="checkbox" name="use" value="offsetY" /> Vertical position</label><br /><input type="number" name="offsetY" min={-1} max={1} step={0.05} defaultValue={0} /></p>
           <p><label><input type="checkbox" name="use" value="borderEnabled" /> Border on or off</label><br />

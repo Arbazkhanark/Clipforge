@@ -40,13 +40,13 @@ export interface RenderResult {
 }
 
 export async function renderVideo(args: {
-  inputPath: string; outputPath: string; logoPath?: string; backgroundImagePath?: string; settings: RenderSettings;
+  inputPath: string; outputPath: string; logoPath?: string; backgroundImagePath?: string; layerPaths?: Record<string, string>; settings: RenderSettings;
   timeoutMs?: number; onProgress?: (percent: number) => void;
 }): Promise<RenderResult> {
   const startedAt = Date.now();
   const sourceProbe = await probeVideo(args.inputPath);
   const source: SourceVideoInfo = { width: sourceProbe.width, height: sourceProbe.height, durationSeconds: sourceProbe.durationSeconds };
-  const plan = buildRenderArgs({ inputPath: args.inputPath, outputPath: args.outputPath, logoPath: args.logoPath, backgroundImagePath: args.backgroundImagePath, source, settings: args.settings });
+  const plan = buildRenderArgs({ inputPath: args.inputPath, outputPath: args.outputPath, logoPath: args.logoPath, backgroundImagePath: args.backgroundImagePath, layerPaths: args.layerPaths, source, settings: args.settings });
 
   const { code, stderr, timedOut } = await runCommand("ffmpeg", plan.args, (chunk) => {
     const percent = progressPercent(parseProgressSeconds(chunk), source.durationSeconds);

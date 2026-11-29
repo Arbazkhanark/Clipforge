@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DEFAULT_EDITING_SETTINGS, computePreviewLayout, parseEditingSettings, parseEditorQuery, toRenderSettings, trimDurationProblems } from "../src/lib/domain/editing-settings.ts";
+import { compositionLayersForSource, DEFAULT_EDITING_SETTINGS, computePreviewLayout, moveCompositionLayer, parseEditingSettings, parseEditorQuery, resizeCompositionLayer, toRenderSettings, trimDurationProblems } from "../src/lib/domain/editing-settings.ts";
 import { clampEditorOffset, clampEditorZoom, formatEditorZoomPercent, panEditorCamera, pinchEditorZoom, resetEditorCamera, stepEditorZoom, wheelEditorZoom } from "../src/lib/domain/editor-gestures.ts";
 import { buildRenderArgs } from "../src/lib/render/ffmpeg-command.ts";
 import { readPixel, renderVideo } from "../src/lib/render/render-runner.ts";
@@ -19,6 +19,7 @@ import { getEditorPageData } from "../src/server/queries.ts";
 import { MemoryMediaStorage } from "../src/server/storage/memory-storage.ts";
 import EditorPage from "../app/(app)/editor/page.tsx";
 import { EditorVideoPreview } from "../src/components/EditorVideoPreview.tsx";
+import { CompositionLayerManager } from "../src/components/CompositionLayerManager.tsx";
 import { ffmpegAvailable, makeFixtures, type Fixtures } from "./helpers/media-fixtures.ts";
 import { NOW, makeMedia } from "./helpers.ts";
 
@@ -38,7 +39,7 @@ test("settings: the defaults are valid; unknown keys are dropped; the parsed res
 
 test("settings: every limit is enforced (same rules as the renderer), including colours that could break the filter graph", () => {
   const bad: [string, unknown][] = [
-    ["not an object", "x"], ["null", null], ["array", []], ["aspect", base({ aspect: "2:1" })], ["aspect type", base({ aspect: 5 })], ["zoom low", base({ zoom: 0.5 })], ["zoom high", base({ zoom: 3.01 })], ["zoom NaN", base({ zoom: NaN })], ["zoom text", base({ zoom: "2" })],
+    ["not an object", "x"], ["null", null], ["array", []], ["aspect", base({ aspect: "2:1" })], ["aspect type", base({ aspect: 5 })], ["zoom low", base({ zoom: 0.05 })], ["zoom high", base({ zoom: 5.01 })], ["zoom NaN", base({ zoom: NaN })], ["zoom text", base({ zoom: "2" })],
     ["offset", base({ offsetX: 1.5 })], ["offset low", base({ offsetY: -2 })], ["border thick", base({ border: { thicknessPx: 41, colorHex: "#000000" } })], ["border fraction", base({ border: { thicknessPx: 1.5, colorHex: "#000000" } })],
     ["border colour", base({ border: { thicknessPx: 5, colorHex: "green" } })], ["border colour injection", base({ border: { thicknessPx: 5, colorHex: "#00ff00[x];movie=/etc/passwd" } })], ["border missing", { ...DEFAULT_EDITING_SETTINGS, border: undefined }],
     ["solid colour", base({ background: { kind: "solid", colorHex: "#12" } })], ["background kind", base({ background: { kind: "video" } })], ["background missing", { ...DEFAULT_EDITING_SETTINGS, background: null }], ["blur high", base({ background: { kind: "blur", strength: 99 } })],
@@ -46,21 +47,66 @@ test("settings: every limit is enforced (same rules as the renderer), including 
     ["logo position", base({ logo: { mediaId: "l1", widthFraction: 0.2, centerX: 1.5, centerY: 0.5, opacity: 1 } })], ["logo opacity", base({ logo: { mediaId: "l1", widthFraction: 0.2, centerX: 0.5, centerY: 0.5, opacity: 0 } })], ["logo not object", base({ logo: "l1" })],
   ];
   for (const [name, input] of bad) { const r = parseEditingSettings(input); assert.equal(r.ok, false, name); assert.ok(!r.ok && r.problems.length > 0, name); }
-  const good = parseEditingSettings(base({ aspect: "4:5", zoom: 3, offsetX: -1, offsetY: 1, background: { kind: "solid", colorHex: "#AbCdEf" }, border: { thicknessPx: 40, colorHex: "#000000" }, logo: { mediaId: "l1", widthFraction: 0.5, centerX: 0, centerY: 1, opacity: 0.1 } }));
+  const good = parseEditingSettings(base({ aspect: "4:5", zoom: 5, offsetX: -1, offsetY: 1, background: { kind: "solid", colorHex: "#AbCdEf" }, border: { thicknessPx: 40, colorHex: "#000000" }, logo: { mediaId: "l1", widthFraction: 0.5, centerX: 0, centerY: 1, opacity: 0.1 } }));
   assert.ok(good.ok);
+});
+
+test("composition settings are bounded, preserve legacy settings, and build a durable source layer", () => {
+  const layer = { id: "main", mediaId: "v1", name: "Main clip", kind: "video" as const, role: "main" as const, x: 0.5, y: 0.5, width: 0.42, height: 0.7, opacity: 1, fit: "contain" as const, visible: true, locked: false, border: { thicknessPx: 0, colorHex: "#ffffff" } };
+  const overlay = { ...layer, id: "overlay", mediaId: "image1", name: "Sticker", kind: "gif" as const, role: "overlay" as const, x: 0.8, y: 0.2, width: 0.2, height: 0.2, opacity: 0.6, border: { thicknessPx: 2, colorHex: "#112233" } };
+  const valid = parseEditingSettings(base({ layers: [layer, overlay] }));
+  assert.ok(valid.ok); if (!valid.ok) return;
+  assert.deepEqual(valid.settings.layers?.map((item) => [item.id, item.mediaId, item.role]), [["main", "v1", "main"], ["overlay", "image1", "overlay"]]);
+  const locked = parseEditingSettings(base({ layers: [{ ...layer, aspectRatioLocked: true }, overlay] }));
+  assert.ok(locked.ok && locked.settings.layers?.[0]?.aspectRatioLocked === true, "the ratio lock survives settings persistence");
+  assert.equal(parseEditingSettings(base({ layers: [{ ...layer, aspectRatioLocked: "yes" }, overlay] })).ok, false, "malformed ratio-lock state is rejected");
+  assert.equal(parseEditingSettings(base({ layers: [layer, { ...overlay, id: "main" }] })).ok, false, "duplicate layer identities are refused");
+  assert.equal(parseEditingSettings(base({ layers: [layer, { ...overlay, role: "main" }] })).ok, false, "exactly one main video is required");
+  assert.equal(parseEditingSettings(base({ layers: [{ ...layer, kind: "image" }] })).ok, false, "the main layer cannot reference a still image");
+  assert.equal(parseEditingSettings(base({ layers: [layer, { ...overlay, width: 0.001 }] })).ok, false, "sub-pixel geometry is refused");
+  const old = parseEditingSettings(DEFAULT_EDITING_SETTINGS); assert.ok(old.ok); if (!old.ok) return;
+  assert.equal(old.settings.layers, undefined, "old stored settings keep their original representation");
+  const upgraded = compositionLayersForSource(old.settings, { id: "v1", title: "Main clip", width: 160, height: 120 });
+  assert.equal(upgraded.length, 1); assert.deepEqual([upgraded[0]!.mediaId, upgraded[0]!.role], ["v1", "main"]);
+});
+
+test("composition aspect lock keeps layer width/height ratio for inspector and canvas resizing", () => {
+  const layer = { width: 0.4, height: 0.2, aspectRatioLocked: true };
+  assert.deepEqual(resizeCompositionLayer(layer, { width: 0.6 }), { width: 0.6, height: 0.3 });
+  assert.deepEqual(resizeCompositionLayer(layer, { height: 0.4 }), { width: 0.8, height: 0.4 });
+  const dragged = resizeCompositionLayer(layer, { width: 0.5, height: 0.3 });
+  assert.ok(Math.abs(dragged.width / dragged.height - 2) < 0.000001);
+  assert.deepEqual(resizeCompositionLayer({ ...layer, aspectRatioLocked: false }, { width: 0.6, height: 0.4 }), { width: 0.6, height: 0.4 });
+});
+
+test("composition layer send-back and bring-front reorder without disturbing intervening layers", () => {
+  assert.deepEqual(moveCompositionLayer(["background", "main", "logo"], 0, 2), ["main", "logo", "background"]);
+  assert.deepEqual(moveCompositionLayer(["background", "main", "logo"], 2, 0), ["logo", "background", "main"]);
+  assert.deepEqual(moveCompositionLayer(["background", "main", "logo"], -1, 2), ["background", "main", "logo"]);
+});
+
+test("composition layer manager exposes add, select, duplicate, order, visibility, lock and deletion controls", () => {
+  const layer = compositionLayersForSource(DEFAULT_EDITING_SETTINGS, { id: "v1", title: "Main clip", width: 160, height: 120 })[0]!;
+  const overlay = { ...layer, id: "overlay-layer", mediaId: "overlay", name: "Sticker", role: "overlay" as const, kind: "image" as const };
+  const assets = [{ id: "overlay", title: "Sticker", kind: "image" as const, mimeType: "image/png", sizeBytes: 1000, durationMs: null, status: "active" as const, validation: "verified" as const, hasThumbnail: true, width: 200, height: 100 }, { id: "second-video", title: "Cutaway", kind: "video" as const, mimeType: "video/mp4", sizeBytes: 2000, durationMs: 1000, status: "active" as const, validation: "verified" as const, hasThumbnail: true, width: 200, height: 100 }];
+  const page = html(<CompositionLayerManager initialLayers={[overlay]} sourceId="v1" assets={assets} formId="editor-form" />);
+  for (const text of ["Add from Media Library", "Sticker", "Move Sticker up", "Send Sticker to back", "Bring Sticker to front", "Layer name", "Lock width/height ratio", "Center X", "Width", "Opacity", "Border thickness"]) assert.ok(page.includes(text), text);
+  assert.ok(page.includes('name="layers"') && page.includes('name="selectedLayer"'));
+  assert.ok(page.includes('aria-label="Replace layer media"'));
+  assert.ok(page.includes('value="second-video"'), "an overlay can be replaced with another owned asset");
 });
 
 test("interactive camera controls share bounded zoom and position math", () => {
   assert.equal(pinchEditorZoom(1.5, 100, 150), 2.25, "pinch out zooms in");
-  assert.equal(pinchEditorZoom(1.5, 100, 50), 1, "pinch in is clamped at minimum");
-  assert.equal(pinchEditorZoom(2.8, 100, 150), 3, "pinch out is clamped at maximum");
+  assert.equal(pinchEditorZoom(1.5, 100, 10), 0.15, "pinch in supports substantial zoom out");
+  assert.equal(pinchEditorZoom(2.8, 100, 500), 5, "pinch out is clamped at maximum");
   assert.ok(wheelEditorZoom(1.5, -100) > 1.5, "wheel up zooms in");
   assert.ok(wheelEditorZoom(1.5, 100) < 1.5, "wheel down zooms out");
-  assert.equal(stepEditorZoom(1, -1), 1); assert.equal(stepEditorZoom(3, 1), 3);
+  assert.equal(stepEditorZoom(0.1, -1), 0.1); assert.equal(stepEditorZoom(5, 1), 5);
   assert.equal(stepEditorZoom(1.5, 1), 1.55);
-  assert.equal(clampEditorZoom(Number.NaN), 1); assert.equal(clampEditorOffset(2), 1); assert.equal(clampEditorOffset(-2), -1);
+  assert.equal(clampEditorZoom(Number.NaN), 0.1); assert.equal(clampEditorZoom(0.05), 0.1); assert.equal(clampEditorZoom(6), 5); assert.equal(clampEditorOffset(2), 1); assert.equal(clampEditorOffset(-2), -1);
   assert.deepEqual(resetEditorCamera(), { zoom: 1, offsetX: 0, offsetY: 0 });
-  assert.equal(formatEditorZoomPercent(1.55), "155%"); assert.equal(formatEditorZoomPercent(99), "300%");
+  assert.equal(formatEditorZoomPercent(1.55), "155%"); assert.equal(formatEditorZoomPercent(99), "500%");
   assert.deepEqual(panEditorCamera({ zoom: 1.5, offsetX: 0.9, offsetY: -0.9 }, 100, -100, 100, 100), { offsetX: 1, offsetY: -1 });
   assert.deepEqual(panEditorCamera({ zoom: 1, offsetX: 0.25, offsetY: -0.25 }, 50, 25, 100, 100), { offsetX: 1, offsetY: 0.25 });
 });
@@ -165,6 +211,19 @@ test("preview UI: border is attached to the media element and original compariso
   assert.ok(!page.includes("data-border"));
 });
 
+test("composition preview expands a layer's outer box by the same border pixels as FFmpeg", () => {
+  const main = compositionLayersForSource(DEFAULT_EDITING_SETTINGS, { id: "owned-video", title: "Main", width: 720, height: 1280 })[0]!;
+  const bordered = { ...main, width: 0.5, height: 0.5, border: { thicknessPx: 12, colorHex: "#12abef" } };
+  const settings = { ...DEFAULT_EDITING_SETTINGS, layers: [bordered] };
+  const page = html(<EditorVideoPreview videoUrl="/api/media/file?id=owned-video&variant=preview" sourceId="owned-video" sourceWidth={720} sourceHeight={1280} durationMs={12000} settings={settings} maxResolution="720p" images={[]} formId="editor-form" />);
+  const canvas = computePreviewLayout(settings, { width: 720, height: 1280 }, 1, "720p").canvas;
+  const outerWidth = ((bordered.width * canvas.width + 24) / canvas.width) * 100;
+  const outerHeight = ((bordered.height * canvas.height + 24) / canvas.height) * 100;
+  assert.ok(page.includes(`width:${outerWidth}%`));
+  assert.ok(page.includes(`height:${outerHeight}%`));
+  assert.ok(page.includes("border:12px solid #12abef"));
+});
+
 test("REAL FFMPEG PROOF: pixels in a real render sit where the preview layout predicts (background, border, video, logo)", { skip: !ffmpegAvailable ? "ffmpeg not installed" : false }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "clipforge-editor-")); tmp.push(dir);
   writeFileSync(join(dir, "src.mp4"), fixtures.mp4);                                                  // 160x120
@@ -182,6 +241,28 @@ test("REAL FFMPEG PROOF: pixels in a real render sit where the preview layout pr
   const centre = await readPixel(out, 360, layout.video.y + Math.floor(layout.video.height / 2));
   assert.ok(!(centre[0] > 200 && centre[1] < 60) && !(centre[1] > 200 && centre[0] < 60), `centre ${centre}`); // neither background nor border
   near(await readPixel(out, layout.logo!.x + Math.floor(layout.logo!.width / 2), layout.logo!.y + Math.floor(layout.logo!.height / 2)), [255, 255, 0], 60); // the logo sits where the sketch puts it
+});
+
+test("REAL FFMPEG: multi-layer composition consumes durable image layer paths and places the overlay over the selected video", { skip: !ffmpegAvailable ? "ffmpeg not installed" : false }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clipforge-composition-")); tmp.push(dir);
+  writeFileSync(join(dir, "src.mp4"), fixtures.mp4);
+  const overlayPath = join(dir, "overlay.png");
+  const image = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0xffff00:s=100x50", "-frames:v", "1", overlayPath]);
+  assert.equal(image.status, 0, "could not create the synthetic composition overlay");
+  const gifPath = join(dir, "overlay.gif");
+  const gif = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x00ffff:s=32x32:r=5:d=1", "-loop", "0", gifPath]);
+  assert.equal(gif.status, 0, "could not create the synthetic composition GIF");
+  const main = { id: "main", mediaId: "v1", name: "Main", kind: "video" as const, role: "main" as const, x: 0.5, y: 0.5, width: 0.42, height: 0.42, opacity: 1, fit: "contain" as const, visible: true, locked: false, border: { thicknessPx: 0, colorHex: "#ffffff" } };
+  const overlay = { ...main, id: "overlay", mediaId: "image1", name: "Yellow overlay", kind: "image" as const, role: "overlay" as const, x: 0.75, y: 0.75, width: 0.2, height: 0.2, opacity: 1, border: { thicknessPx: 0, colorHex: "#ffffff" } };
+  const videoLayer = { ...overlay, id: "video-overlay", mediaId: "video2", name: "Second video", kind: "video" as const, role: "background" as const, x: 0.2, y: 0.2, width: 0.2, height: 0.2 };
+  const gifLayer = { ...overlay, id: "gif-overlay", mediaId: "gif1", name: "Animated overlay", kind: "gif" as const, role: "logo" as const, x: 0.2, y: 0.75, width: 0.16, height: 0.16 };
+  const parsed = parseEditingSettings(base({ background: { kind: "solid", colorHex: "#ff00ff" }, layers: [main, videoLayer, gifLayer, overlay] })); assert.ok(parsed.ok); if (!parsed.ok) return;
+  const result = await renderVideo({ inputPath: join(dir, "src.mp4"), outputPath: join(dir, "out.mp4"), layerPaths: { overlay: overlayPath, "video-overlay": join(dir, "src.mp4"), "gif-overlay": gifPath }, settings: toRenderSettings(parsed.settings, "720p") });
+  assert.deepEqual(result.problems, []); assert.equal(result.succeeded, true); assert.equal(result.outputValidated, true);
+  const near = (actual: [number, number, number], expected: [number, number, number], tolerance = 45) => assert.ok(actual.every((value, index) => Math.abs(value - (expected[index] as number)) <= tolerance), `${actual} not near ${expected}`);
+  near(await readPixel(join(dir, "out.mp4"), 5, 5), [255, 0, 255]);
+  near(await readPixel(join(dir, "out.mp4"), 540, 960), [255, 255, 0]);
+  near(await readPixel(join(dir, "out.mp4"), 144, 960), [0, 255, 255], 80);
 });
 
 test("REAL FFMPEG: selected trim range produces an export of the requested duration", { skip: !ffmpegAvailable ? "ffmpeg not installed" : false }, async () => {
@@ -286,6 +367,24 @@ test("page data: your video only; other users' videos, images and missing ids al
   assert.equal((await errorOf(getEditorPageData(ctxFor(null), { mediaId: undefined, search: {} }))).status, 401);
 });
 
+test("page data: saved layer assets outside the first media page load only for their owner", async () => {
+  repo.media.set("v1", { ...repo.media.get("v1")!, durationMs: 1000 });
+  const older = makeMedia({ id: "savedOverlay", ownerId: "bob", kind: "image", title: "Saved overlay", mimeType: "image/png", width: 100, height: 50, createdAt: new Date(NOW.getTime() - 10_000) });
+  repo.media.set(older.id, older);
+  for (let index = 0; index < 52; index++) {
+    const id = `newImage${index}`;
+    repo.media.set(id, makeMedia({ id, ownerId: "bob", kind: "image", title: `New image ${index}`, createdAt: new Date(NOW.getTime() + index + 1) }));
+  }
+  const main = { id: "main", mediaId: "v1", name: "Main", kind: "video" as const, role: "main" as const, x: 0.5, y: 0.5, width: 0.5, height: 0.5, opacity: 1, fit: "contain" as const, visible: true, locked: false, border: { thicknessPx: 0, colorHex: "#ffffff" } };
+  const overlay = { ...main, id: "saved-overlay", mediaId: older.id, name: "Saved overlay", kind: "image" as const, role: "logo" as const };
+  const saved = await saveCurrentVideoSettings(ctxFor("bob"), { mediaId: "v1", settings: base({ layers: [main, overlay] }) });
+  assert.equal(saved.mediaId, "v1");
+  const page = await getEditorPageData(ctxFor("bob"), { mediaId: "v1", search: {} });
+  assert.ok(page.compositionChoices.some((item) => item.id === older.id));
+  assert.ok(page.settings.layers?.some((item) => item.mediaId === older.id));
+  assert.ok(page.compositionChoices.every((item) => item.id !== "evelogo"));
+});
+
 test("page: without a video it lists yours to choose from; templates show 'N of limit'", async () => {
   const none = html(await EditorPage({}));
   assert.ok(none.includes("Choose a video")); assert.ok(none.includes('href="/editor?media=v1"')); assert.ok(none.includes("Clip")); assert.ok(!none.includes("Eve clip"));
@@ -297,8 +396,8 @@ test("page: without a video it lists yours to choose from; templates show 'N of 
 
 test("page: the form has every control and the actual preview uses the authorized media route", async () => {
   const page = html(await EditorPage({ searchParams: Promise.resolve({ media: "v1" }) }));
-  assert.equal((page.match(/class="editor-accordion"/g) ?? []).length, 5, "all five editing groups stay reachable as native accordions");
-  for (const group of ["Trim video", "Shape &amp; position", "Background", "Border", "Logo"]) assert.ok(page.includes(group), group);
+  assert.equal((page.match(/class="editor-accordion"/g) ?? []).length, 6, "all six editing groups stay reachable as native accordions");
+  for (const group of ["Trim video", "Shape &amp; position", "Composition layers", "Background", "Border", "Logo"]) assert.ok(page.includes(group), group);
   assert.ok(page.includes('class="editor-video-preview"') && page.includes('class="editor-video-stage"'));
   for (const name of ['name="aspect"', 'name="zoom"', 'name="offsetX"', 'name="offsetY"', 'name="trimStart"', 'name="trimEnd"', 'name="bg"', 'name="blur"', 'name="bgColor"', 'name="borderPx"', 'name="borderColor"', 'name="logoMedia"', 'name="logoWidth"', 'name="logoX"', 'name="logoY"', 'name="logoOpacity"', 'name="media"', 'name="name"']) assert.ok(page.includes(name), name);
   for (const label of ["9:16 (Reels, recommended)", "4:5", "1:1", "16:9", "Original"]) assert.ok(page.includes(label), label);
@@ -310,8 +409,8 @@ test("page: the form has every control and the actual preview uses the authorize
   assert.ok(page.includes('aria-label="Zoom out"') && page.includes('aria-label="Zoom in"') && page.includes("Reset zoom"));
   assert.ok(page.includes('id="editor-range-zoom-value">100%</output>'));
   const zoomSlider = page.match(/<input[^>]*name="zoom"[^>]*>/)?.[0] ?? "";
-  assert.ok(zoomSlider.includes('min="1"') && zoomSlider.includes('max="3"') && zoomSlider.includes('step="0.05"'));
-  assert.ok(page.includes('data-zoom-action="out"') && page.includes('data-zoom-action="in"') && page.includes('data-zoom-action="reset"'));
+  assert.ok(zoomSlider.includes('min="0.1"') && zoomSlider.includes('max="5"') && zoomSlider.includes('step="0.05"'));
+  assert.ok(page.includes('data-zoom-action="out"') && page.includes('data-zoom-action="in"') && page.includes('data-zoom-action="reset"') && page.includes('data-zoom-action="fit"'));
   assert.ok(page.includes("two fingers to zoom") && page.includes("Page scrolling works outside the preview"));
   assert.ok(page.includes('aria-label="Preview playback controls"') && page.includes("Preview position"));
   assert.ok(page.includes("touch-action:none"));
@@ -326,7 +425,7 @@ test("page: the form has every control and the actual preview uses the authorize
 test("page: query settings drive the browser composition - border, background, and draggable logo overlay", async () => {
   const page = html(await EditorPage({ searchParams: Promise.resolve({ media: "v1", aspect: "9:16", bg: "solid", bgColor: "#ff00ff", borderPx: "10", borderColor: "#00ff00", logoMedia: "logo1", logoWidth: "0.2", logoX: "0.5", logoY: "0.1" }) }));
   assert.ok(page.includes('viewBox="0 0 720 1280"')); assert.ok(page.includes("background:#ff00ff")); assert.ok(!page.includes("data-border")); assert.ok(page.includes("data-logo-handle"));
-  assert.ok(page.includes("outline:10px solid #00ff00"));
+  assert.ok(page.includes("border:10px solid #00ff00"));
   assert.ok(page.includes('value="10"')); assert.ok(page.includes("My logo"));
   assert.ok(/<rect data-logo-handle="true"[^>]*x="288" y="92" width="144" height="72"/.test(page));
 });
@@ -335,7 +434,7 @@ test("page: bad values are listed in an alert and replaced by safe defaults; mar
   const page = html(await EditorPage({ searchParams: Promise.resolve({ media: "v1", zoom: "abc", bg: "solid", bgColor: '#ff0000"><script>alert(1)</script>' }) }));
   assert.ok(page.includes('role="alert"')); assert.ok(page.includes("Zoom must be a number.")); assert.ok(!page.includes("<script>")); assert.ok(!page.includes("alert(1)"));
   const foreignLogo = html(await EditorPage({ searchParams: Promise.resolve({ media: "v1", logoMedia: "evelogo" }) }));
-  assert.ok(foreignLogo.includes("must be one of your own images")); assert.ok(!foreignLogo.includes("data-logo-handle")); assert.ok(!foreignLogo.includes("Eve logo"));
+  assert.ok(foreignLogo.includes("must be one of your own active images")); assert.ok(!foreignLogo.includes("data-logo-handle")); assert.ok(!foreignLogo.includes("Eve logo"));
 });
 
 test("page: a video of unknown size says so; someone else's video looks missing; signed-out users are asked to sign in; flash shows after saving", async () => {

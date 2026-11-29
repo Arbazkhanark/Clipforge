@@ -28,6 +28,7 @@ export function hashExportSettings(sourceMediaId: string, settings: RenderSettin
     zoom: settings.zoom, offsetX: settings.offsetX, offsetY: settings.offsetY, border: settings.border,
     ...(settings.trim && (settings.trim.startSeconds !== 0 || settings.trim.endSeconds !== null) ? { trim: settings.trim } : {}),
     logo: settings.logo ?? null, logoMediaId, backgroundMediaId,
+    ...(settings.layers ? { layers: settings.layers } : {}),
   });
   return createHash("sha256").update(body).digest("hex");
 }

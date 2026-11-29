@@ -270,7 +270,7 @@ export const bulkRenderForm = formRoute({
 /** Saves the editor's current settings as a template. The original media is not touched. */
 export const editorSaveForm = formRoute({
   handler: saveEditingTemplate,
-  toInput: (f) => ({ name: f.get("name") ?? "", settings: editorCandidateFromFields((k) => f.get(k) ?? undefined, () => NaN) }), // a non-number becomes NaN, which the strict parser refuses
+  toInput: (f) => ({ mediaId: f.get("media") ?? "", name: f.get("name") ?? "", settings: editorCandidateFromFields((k) => f.get(k) ?? undefined, () => NaN) }), // a non-number becomes NaN, which the strict parser refuses
   success: (r, f) => ({ path: "/editor", code: r.created ? "template_saved" : "template_exists", extra: editorExtra(f) }),
   failurePath: () => "/editor",
   failureExtra: editorExtra,

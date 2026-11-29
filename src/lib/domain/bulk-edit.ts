@@ -2,7 +2,7 @@
 import { ASPECT_RATIOS, type AspectRatio } from "../render/ffmpeg-command.ts";
 import { DEFAULT_EDITING_SETTINGS, parseEditingSettings, type EditingSettings } from "./editing-settings.ts";
 
-export const BULK_FIELDS = ["aspect", "background", "bgColor", "bgImage", "blur", "zoom", "offsetX", "offsetY", "borderEnabled", "borderColor", "borderThickness", "logo", "logoPosition", "logoSize", "logoOpacity"] as const;
+export const BULK_FIELDS = ["aspect", "background", "bgColor", "bgImage", "blur", "zoom", "offsetX", "offsetY", "borderEnabled", "borderColor", "borderThickness", "logo", "logoPosition", "logoSize", "logoOpacity", "composition"] as const;
 export type BulkField = (typeof BULK_FIELDS)[number];
 
 export interface SettingsPatch {
@@ -23,6 +23,7 @@ export interface SettingsPatch {
   logoSize?: number;
   logoOpacity?: number;
   trim?: EditingSettings["trim"];
+  layers?: EditingSettings["layers"];
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -43,7 +44,7 @@ function num(raw: string | undefined, label: string, problems: string[]): number
 }
 
 /** Reads the ticked fields. Unticked fields are absent from the patch, so each video keeps them. */
-export function parseBulkForm(get: (key: string) => string | undefined, getAll: (key: string) => string[]): { ok: true; mediaIds: string[]; patch: SettingsPatch; lines: string[]; styleTemplateId?: string; copyTemplateTrim: boolean } | { ok: false; problems: string[] } {
+export function parseBulkForm(get: (key: string) => string | undefined, getAll: (key: string) => string[]): { ok: true; mediaIds: string[]; patch: SettingsPatch; lines: string[]; styleTemplateId?: string; copyTemplateTrim: boolean; useComposition: boolean } | { ok: false; problems: string[] } {
   const problems: string[] = [];
   const mediaIds: string[] = [];
   for (const id of getAll("media")) {
@@ -54,8 +55,9 @@ export function parseBulkForm(get: (key: string) => string | undefined, getAll: 
   const use = new Set(getAll("use").filter((field): field is BulkField => (BULK_FIELDS as readonly string[]).includes(field)));
   const styleTemplateId = get("styleTemplateId")?.trim() || undefined;
   const copyTemplateTrim = get("copyTemplateTrim") === "yes";
+  const useComposition = use.has("composition");
   if (styleTemplateId && !ID.test(styleTemplateId)) problems.push("Choose one of your saved styles.");
-  if (styleTemplateId && use.size > 0) problems.push("Choose a saved style or individual settings, not both.");
+  if (styleTemplateId && [...use].some((field) => field !== "composition")) problems.push("Choose a saved style or individual settings, not both.");
   if (!styleTemplateId && use.size === 0) problems.push("Choose a saved style or at least one setting to apply.");
   if (copyTemplateTrim && !styleTemplateId) problems.push("Choose a saved style before copying its trim range.");
   const patch: SettingsPatch = {};
@@ -114,7 +116,8 @@ export function parseBulkForm(get: (key: string) => string | undefined, getAll: 
   }
   if (use.has("logoSize")) { const logoSize = num(get("logoWidth"), "Logo size", problems); if (logoSize !== undefined) { patch.logoSize = logoSize; lines.push(`Logo size: ${logoSize}`); } }
   if (use.has("logoOpacity")) { const logoOpacity = num(get("logoOpacity"), "Logo opacity", problems); if (logoOpacity !== undefined) { patch.logoOpacity = logoOpacity; lines.push(`Logo opacity: ${logoOpacity}`); } }
-  return problems.length > 0 ? { ok: false, problems } : { ok: true, mediaIds, patch, lines, ...(styleTemplateId ? { styleTemplateId } : {}), copyTemplateTrim };
+  if (useComposition && !styleTemplateId) problems.push("Choose a saved composition template before applying its layers.");
+  return problems.length > 0 ? { ok: false, problems } : { ok: true, mediaIds, patch, lines, ...(styleTemplateId ? { styleTemplateId } : {}), copyTemplateTrim, useComposition };
 }
 
 /**
@@ -129,6 +132,7 @@ export function applySettingsPatch(current: EditingSettings, patch: SettingsPatc
   if (patch.offsetX !== undefined) next.offsetX = patch.offsetX;
   if (patch.offsetY !== undefined) next.offsetY = patch.offsetY;
   if (patch.trim) next.trim = { ...patch.trim };
+  if (patch.layers) next.layers = patch.layers.map((layer) => ({ ...layer, border: { ...layer.border } }));
 
   let background = next.background;
   if (patch.backgroundKind === "solid") background = { kind: "solid", colorHex: patch.solidColor ?? (background.kind === "solid" ? background.colorHex : "#000000") };

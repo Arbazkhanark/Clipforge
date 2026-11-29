@@ -31,7 +31,7 @@ export interface RenderJob {
 }
 
 export interface ExportRunner {
-  render(args: { inputPath: string; outputPath: string; logoPath?: string; backgroundImagePath?: string; settings: RenderSettings }): Promise<RenderResult>;
+  render(args: { inputPath: string; outputPath: string; logoPath?: string; backgroundImagePath?: string; layerPaths?: Record<string, string>; settings: RenderSettings }): Promise<RenderResult>;
 }
 
 export const ffmpegExportRunner: ExportRunner = {
@@ -42,6 +42,7 @@ interface PreparedExport {
   sourceKey: string;
   logoKey: string | null;
   backgroundKey: string | null;
+  layerKeys: Record<string, string>;
   settings: RenderSettings;
   settingsHash: string;
   logoMediaId: string | null;
@@ -115,6 +116,16 @@ async function withFile<T>(storage: MediaStorage, key: string | null, work: (fil
   return storage.runWithCommittedFile(key, (filePath) => work(filePath));
 }
 
+async function withLayerFiles<T>(storage: MediaStorage, keys: Record<string, string>, work: (paths: Record<string, string>) => Promise<T>): Promise<T> {
+  const entries = Object.entries(keys);
+  const open = async (index: number, paths: Record<string, string>): Promise<T> => {
+    if (index >= entries.length) return work(paths);
+    const [id, key] = entries[index]!;
+    return storage.runWithCommittedFile(key, (filePath) => open(index + 1, { ...paths, [id]: filePath }));
+  };
+  return open(0, {});
+}
+
 async function runClaimedRenderJob(job: RenderJob, claimed: RenderJobRecord): Promise<void> {
   const held = prepared.get(job);
   if (!held) { job.status = "failed"; job.message = "Rendering failed before a finished file was saved. The original video was not changed."; return; }
@@ -150,11 +161,12 @@ async function runClaimedRenderJob(job: RenderJob, claimed: RenderJobRecord): Pr
       if (info && size === info.sizeBytes && await ctx.repo.completeRenderJob(job.id, job.ownerId, fence.lockToken, new Date(), existing.id)) { job.status = "completed"; job.outputId = existing.id; job.message = "This export was already rendered."; return; }
       await recordFailure(ctx, job, "An earlier export for these settings is missing its file.", "render_previous_output_missing", "existing output unavailable", claimed); return;
     }
-    const result = await withFile(storage, spec.backgroundKey, (backgroundImagePath) => withFile(storage, spec.logoKey, (logoPath) =>
+    const result = await withLayerFiles(storage, spec.layerKeys, (layerPaths) => withFile(storage, spec.backgroundKey, (backgroundImagePath) => withFile(storage, spec.logoKey, (logoPath) =>
       storage.runWithCommittedFile(spec.sourceKey, (inputPath) => runner.render({
         inputPath, outputPath, settings: spec.settings,
+        ...(Object.keys(layerPaths).length ? { layerPaths } : {}),
         ...(logoPath ? { logoPath } : {}), ...(backgroundImagePath ? { backgroundImagePath } : {}),
-      }))));
+      })))));
     if (!result.succeeded || !result.outputValidated || !result.outputProbe) {
       await recordFailure(ctx, job, publicRenderFailure(result.problems), "render_output", result.problems.join(" "), claimed);
       return;
@@ -235,9 +247,24 @@ export async function runNextPersistedRenderJob(ctx: RequestContext, workerId: s
   if (plan.features.maxResolution !== maxResolution) { await failInvalid("Your plan changed before rendering. Submit the export again to apply current limits."); return "processed"; }
   const settings = parsed.settings;
   let logoKey: string | null = null, backgroundKey: string | null = null;
+  const layerKeys: Record<string, string> = {};
   try {
     if (settings.logo) logoKey = await ownImage(ctx, claimed.ownerId, settings.logo.mediaId, "The logo");
     if (settings.background.kind === "image") backgroundKey = await ownImage(ctx, claimed.ownerId, settings.background.mediaId, "The background image");
+    if (settings.layers) {
+      const main = settings.layers.find((layer) => layer.role === "main");
+      if (!main || main.mediaId !== media.id) throw new Error("Main layer mismatch");
+      for (const layer of settings.layers) {
+        if (layer.role === "main" || !layer.visible) continue;
+        const asset = await ctx.repo.getMedia(layer.mediaId);
+        const actualKind = asset?.mimeType === "image/gif" ? "gif" : asset?.kind ?? "video";
+        const maxProblems = layer.kind === "video" && asset ? sourceRenderProblems(asset) : [];
+        if (!asset || asset.ownerId !== claimed.ownerId || asset.status !== "active" || actualKind !== layer.kind || maxProblems.length > 0) throw new Error("Composition layer unavailable");
+        const info = await ctx.repo.getMediaStorageInfo(asset.id);
+        if (!info?.storageKey) throw new Error("Composition layer file missing");
+        layerKeys[layer.id] = info.storageKey;
+      }
+    }
   } catch {
     await failInvalid("A logo or background image is no longer available."); return "processed";
   }
@@ -246,7 +273,7 @@ export async function runNextPersistedRenderJob(ctx: RequestContext, workerId: s
   if (settingsHash !== claimed.settingsHash) { await failInvalid("The saved render settings failed validation. Submit the export again."); return "processed"; }
   if (!ctx.media || ctx.media.unavailable) { await failInvalid("The private media folder is not available. Nothing was rendered."); return "processed"; }
   const job: RenderJob = { id: claimed.id, ownerId: claimed.ownerId, sourceMediaId: media.id, status: "processing", message: null, outputId: null, userLimit: plan.limits.concurrentJobs };
-  prepared.set(job, { ctx, runner, record: claimed, export: { sourceKey: info.storageKey, logoKey, backgroundKey, settings: renderSettings, settingsHash, logoMediaId: settings.logo?.mediaId ?? null, backgroundMediaId: settings.background.kind === "image" ? settings.background.mediaId : null } });
+  prepared.set(job, { ctx, runner, record: claimed, export: { sourceKey: info.storageKey, logoKey, backgroundKey, layerKeys, settings: renderSettings, settingsHash, logoMediaId: settings.logo?.mediaId ?? null, backgroundMediaId: settings.background.kind === "image" ? settings.background.mediaId : null } });
   await runClaimedRenderJob(job, claimed);
   return "processed";
 }
@@ -268,7 +295,7 @@ export async function startExport(ctx: RequestContext, rawInput: unknown, runner
   }
   const parsed = parseEditingSettings(settingsInput);
   if (!parsed.ok) throw validationFailed(parsed.problems);
-  const settings: EditingSettings = parsed.settings;
+  let settings: EditingSettings = parsed.settings;
 
   const media = await ctx.repo.getMedia(mediaId);
   if (!media) throw notFound("Video");
@@ -280,6 +307,22 @@ export async function startExport(ctx: RequestContext, rawInput: unknown, runner
   const trimProblems = trimDurationProblems(settings.trim, (media.durationMs ?? 0) / 1000);
   if (trimProblems.length > 0) throw validationFailed(trimProblems);
   const durationSeconds = (media.durationMs ?? 0) / 1000;
+  const layerKeys: Record<string, string> = {};
+  if (settings.layers) {
+    const main = settings.layers.find((layer) => layer.role === "main");
+    if (!main || (main.mediaId !== mediaId && main.mediaId !== "__source__")) throw validationFailed(["The main composition layer must be the selected video."]);
+    const normalizedLayers = settings.layers.map((layer) => layer.role === "main" ? { ...layer, mediaId } : layer);
+    settings = { ...settings, layers: normalizedLayers };
+    for (const layer of normalizedLayers) {
+      if (layer.role === "main" || !layer.visible) continue;
+      const asset = await ctx.repo.getMedia(layer.mediaId);
+      const actualKind = asset?.mimeType === "image/gif" ? "gif" : asset?.kind ?? "video";
+      if (!asset || asset.ownerId !== userId || asset.status !== "active" || actualKind !== layer.kind || (layer.kind === "video" && sourceRenderProblems(asset).length > 0)) throw validationFailed([`Layer “${layer.name}” is not an active compatible asset in your library.`]);
+      const info = await ctx.repo.getMediaStorageInfo(asset.id);
+      if (!info?.storageKey) throw validationFailed([`Layer “${layer.name}” is missing its media file.`]);
+      layerKeys[layer.id] = info.storageKey;
+    }
+  }
   const normalizedSettings = settings.trim.startSeconds === 0 && settings.trim.endSeconds === durationSeconds
     ? { ...settings, trim: { startSeconds: 0, endSeconds: null } }
     : settings;
@@ -293,7 +336,7 @@ export async function startExport(ctx: RequestContext, rawInput: unknown, runner
   const plan = getPlan(await ctx.repo.getPlanIdForUser(userId, ctx.now));
   const renderSettings = toRenderSettings(normalizedSettings, plan.features.maxResolution);
   const spec: PreparedExport = {
-    sourceKey: info.storageKey, logoKey, backgroundKey, settings: renderSettings,
+    sourceKey: info.storageKey, logoKey, backgroundKey, layerKeys, settings: renderSettings,
     settingsHash: hashExportSettings(media.id, renderSettings, settings.logo?.mediaId ?? null, settings.background.kind === "image" ? settings.background.mediaId : null),
     logoMediaId: settings.logo?.mediaId ?? null, backgroundMediaId: settings.background.kind === "image" ? settings.background.mediaId : null,
   };

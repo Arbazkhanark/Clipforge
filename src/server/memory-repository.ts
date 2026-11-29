@@ -2254,6 +2254,10 @@ export class MemoryRepository implements Repository {
         const image = this.media.get(imageId);
         if (!image || image.ownerId !== input.ownerId || image.status !== "active" || image.kind !== "image") return "not_owned";
       }
+      for (const mediaId of input.requiredMediaIds ?? []) {
+        const asset = this.media.get(mediaId);
+        if (!asset || asset.ownerId !== input.ownerId || asset.status !== "active") return "not_owned";
+      }
       for (let index = 0; index < input.templates.length; index++) {
         const template = input.templates[index]!; const expected = input.expectedSettings[index]!.settings;
         const current = [...this.templates.values()].find((row) => row.ownerId === input.ownerId && row.name === template.name);
