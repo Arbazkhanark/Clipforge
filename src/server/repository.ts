@@ -310,6 +310,8 @@ export interface Repository {
   transitionComplimentaryAccess(input: { grantId: string; userId: string; adminId: string; action: "HOLD" | "RESUME" | "REVOKE"; note: string | null; now: Date }): Promise<ComplimentaryAccessTransitionResult>;
   listComplimentaryAccessForUser(userId: string): Promise<{ grants: ComplimentaryAccessGrantRecord[]; events: ComplimentaryAccessEventRecord[] }>;
   getActiveComplimentaryAccessState(userId: string): Promise<ComplimentaryAccessState | null>;
+  /** Read-only plan IDs for all active complimentary grants belonging to one user. */
+  listActiveComplimentaryGrantPlanIds(userId: string): Promise<string[]>;
 
   /** The plan whose limits apply to this user right now (free when there is no entitled subscription). */
   getPlanIdForUser(userId: string, now?: Date): Promise<PlanId>;

@@ -593,6 +593,12 @@ export class MemoryRepository implements Repository {
     return { grants, events };
   }
   async getActiveComplimentaryAccessState(userId: string): Promise<ComplimentaryAccessState | null> { await tick(); return [...this.complimentaryAccessGrants.values()].find((grant) => grant.userId === userId && grant.status !== "REVOKED")?.status ?? null; }
+  async listActiveComplimentaryGrantPlanIds(userId: string): Promise<string[]> {
+    await tick();
+    return [...this.complimentaryAccessGrants.values()]
+      .filter((grant) => grant.userId === userId && grant.status === "ACTIVE")
+      .map((grant) => grant.planId);
+  }
 
   private resolvePlanIdForUser(userId: string, at: Date): PlanId {
     const subscriptionEntry = [...this.razorpaySubscriptions.entries()].find(([, value]) => value.userId === userId);

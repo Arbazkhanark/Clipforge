@@ -444,7 +444,7 @@ export function getRuntime(env: Environment = process.env): Runtime {
 export async function buildContext(runtime: Runtime = getRuntime(), request?: Request): Promise<RequestContext> {
   const media = runtime.media ? await runtime.media() : null;
   return {
-    userId: await runtime.currentUserId(request), now: runtime.now(), repo: runtime.repo, newId: runtime.newId, ...(runtime.renders ? { renders: runtime.renders } : {}), ...(runtime.publishingMediaAccess ? { publishingMediaAccess: runtime.publishingMediaAccess } : {}),
+    userId: await runtime.currentUserId(request), runtimeMode: runtime.mode, now: runtime.now(), repo: runtime.repo, newId: runtime.newId, ...(runtime.renders ? { renders: runtime.renders } : {}), ...(runtime.publishingMediaAccess ? { publishingMediaAccess: runtime.publishingMediaAccess } : {}),
     // Meta's maintained Reels publishing sample documents cover_url; real account delivery is not live-verified.
     config: { coverSupport: "supported" },
     ...(media ? { media } : {}),

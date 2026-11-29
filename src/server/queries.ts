@@ -2,7 +2,8 @@
 //  - signed-in user required, permissions checked on the server (a hidden button is not a control),
 //  - only WHITELISTED fields are returned: no storage keys, no URLs, no other users' ids or emails,
 //  - big lists are paged and loaded with few queries (no N+1).
-import { getPlan, type PlanId } from "../lib/billing/catalog.ts";
+import { getPlan, isPlanId, type PlanId } from "../lib/billing/catalog.ts";
+import { resolveEffectiveEntitlement } from "../lib/billing/entitlement-resolver.ts";
 import { describeUsageReset, monthStartUtc } from "../lib/domain/usage-accounting.ts";
 import { compareMedia, mediaMatchesSearch } from "../lib/domain/media-list.ts";
 import { getCollectionCapabilities, hashShareToken, validateShareLink } from "../lib/domain/sharing-permissions.ts";
@@ -146,6 +147,40 @@ export interface CollectionDetail { collection: CollectionCard; videos: MediaCar
 
 const COLLECTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+function highestEligibleComplimentaryPlan(planIds: readonly string[], now: Date): PlanId | null {
+  let highest: PlanId = "free";
+  for (const planId of planIds) {
+    if (!isPlanId(planId) || planId === "free") continue;
+    highest = resolveEffectiveEntitlement({
+      now,
+      legacyPlanId: highest,
+      complimentaryGrant: { planId, status: "ACTIVE" },
+    }).planId;
+  }
+  return highest === "free" ? null : highest;
+}
+
+async function emitCollectionSharingDiagnostic(ctx: RequestContext, ownerId: string, userId: string, resolvedEffectivePlanId: PlanId, recipientLimit: number): Promise<void> {
+  if (ctx.runtimeMode !== "database" || process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] !== "true") return;
+  try {
+    const planIds = await ctx.repo.listActiveComplimentaryGrantPlanIds(ownerId);
+    const candidateCommit = process.env["VERCEL_GIT_COMMIT_SHA"];
+    const buildCommit = candidateCommit && /^[a-f0-9]{7,40}$/i.test(candidateCommit) ? candidateCommit.toLowerCase() : "unknown";
+    console.info(JSON.stringify({
+      event: "collection_sharing_entitlement_diagnostic",
+      runtimeMode: "database",
+      buildCommit,
+      ownerSessionMatch: ownerId === userId,
+      activeComplimentaryGrantFound: planIds.length > 0,
+      approvedPlanId: highestEligibleComplimentaryPlan(planIds, ctx.now),
+      resolvedEffectivePlanId,
+      recipientLimit,
+    }));
+  } catch {
+    // Diagnostics must never affect the collection response, and raw errors may contain private data.
+  }
+}
+
 /** A collection you cannot view looks exactly like one that does not exist. */
 export async function getCollectionDetail(ctx: RequestContext, collectionId: string, requested?: unknown): Promise<CollectionDetail> {
   const userId = requireUser(ctx);
@@ -168,6 +203,7 @@ export async function getCollectionDetail(ctx: RequestContext, collectionId: str
       expiringGrants: ownerPlan.sharing.expiringGrants,
       delegatedManagement: ownerPlan.sharing.delegatedManagement,
     };
+    await emitCollectionSharingDiagnostic(ctx, collection.ownerId, userId, ownerPlan.id, sharingManagement.recipientLimit);
     pendingAccessRequests = (await ctx.repo.listPendingCollectionAccessRequests(collection.id, userId)).map((request) => ({ id: request.id, requesterId: request.requesterId, requestedCapabilities: request.requestedCapabilities, createdAt: request.createdAt }));
     shareLinks = await ctx.repo.listCollectionShareLinksForOwner(collection.id, userId);
   }

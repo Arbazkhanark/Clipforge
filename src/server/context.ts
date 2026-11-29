@@ -28,6 +28,8 @@ export type MediaStorageDestination =
 /** Everything a handler needs. `userId` comes from the verified session on the server - NEVER from the request body. */
 export interface RequestContext {
   userId: string | null;
+  /** Trusted server runtime mode; never serialized into page/API DTOs. */
+  runtimeMode?: "demo" | "unconfigured" | "local" | "database";
   now: Date;
   repo: Repository;
   newId: () => string;

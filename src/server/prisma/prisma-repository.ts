@@ -739,6 +739,10 @@ export class PrismaRepository implements Repository {
     return { grants: grants.map((row) => this.complimentaryGrantFromRow(row)), events: events.map((row) => this.complimentaryEventFromRow(row)) };
   }
   async getActiveComplimentaryAccessState(userId: string): Promise<ComplimentaryAccessState | null> { const row = await this.db.complimentaryAccessGrant.findFirst({ where: { userId, status: { in: ["ACTIVE", "ON_HOLD"] } }, select: { status: true } }); return row ? String(row["status"]) as ComplimentaryAccessState : null; }
+  async listActiveComplimentaryGrantPlanIds(userId: string): Promise<string[]> {
+    const rows = await this.db.complimentaryAccessGrant.findMany({ where: { userId, status: "ACTIVE" }, select: { planId: true } });
+    return rows.map((row) => String(row["planId"]));
+  }
 
   async getPlanIdForUser(userId: string, at = this.now()): Promise<PlanId> {
     let promotionsAvailable = true;

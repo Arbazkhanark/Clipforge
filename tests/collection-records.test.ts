@@ -12,7 +12,9 @@ import { CollectionDetailView } from "../src/components/CollectionViews.tsx";
 import { DEFAULT_EDITING_SETTINGS } from "../src/lib/domain/editing-settings.ts";
 import { toRenderSettings } from "../src/lib/domain/editing-settings.ts";
 import { hashExportSettings } from "../src/lib/render/render-limits.ts";
-import { getPlan } from "../src/lib/billing/catalog.ts";
+import { getPlan, type PlanId } from "../src/lib/billing/catalog.ts";
+import { FakePrismaClient } from "./helpers/fake-prisma.ts";
+import { PrismaRepository } from "../src/server/prisma/prisma-repository.ts";
 
 function context(repo: MemoryRepository, userId: string): RequestContext {
   let n = 0;
@@ -205,6 +207,123 @@ test("paid Pro and active admin-granted complimentary Pro owners get full collec
     const updated = await getCollectionDetail(owner, collectionId);
     assert.equal(updated.sharingManagement?.grants.length, 1);
     assert.equal(updated.shareLinks?.length, 1);
+  }
+});
+
+test("collection-sharing diagnostic is gated, sanitized, and picks the highest approved active grant", async () => {
+  const previousFlag = process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"];
+  const previousCommit = process.env["VERCEL_GIT_COMMIT_SHA"];
+  const originalInfo = console.info;
+  const logs: string[] = [];
+  try {
+    process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = "true";
+    process.env["VERCEL_GIT_COMMIT_SHA"] = "d5840f3";
+    console.info = (message?: unknown) => { if (typeof message === "string") logs.push(message); };
+
+    const db = new FakePrismaClient();
+    await db.complimentaryAccessGrant.create({ data: { id: "diagnostic-pro-id", userId: "diagnostic-owner-id", planId: "pro", status: "ACTIVE" } });
+    await db.complimentaryAccessGrant.create({ data: { id: "diagnostic-agency-id", userId: "diagnostic-owner-id", planId: "agency", status: "ACTIVE" } });
+    await db.complimentaryAccessGrant.create({ data: { id: "diagnostic-unknown-id", userId: "diagnostic-owner-id", planId: "unknown", status: "ACTIVE" } });
+    await db.complimentaryAccessGrant.create({ data: { id: "diagnostic-held-id", userId: "diagnostic-owner-id", planId: "agency", status: "ON_HOLD" } });
+    await db.complimentaryAccessGrant.create({ data: { id: "diagnostic-other-id", userId: "another-owner-id", planId: "agency", status: "ACTIVE" } });
+    const planIds = await new PrismaRepository(db).listActiveComplimentaryGrantPlanIds("diagnostic-owner-id");
+    assert.deepEqual(planIds.sort(), ["agency", "pro", "unknown"], "the Prisma repository read selects only active rows for the exact owner");
+
+    const repo = new MemoryRepository();
+    repo.complimentaryAccessGrants.set("fixture-pro", { id: "fixture-pro", userId: "diagnostic-owner-id", planId: "pro", status: "ACTIVE", grantedByAdminId: "admin-fixture", reason: null, version: 1, createdAt: new Date(), updatedAt: new Date() });
+    repo.complimentaryAccessGrants.set("fixture-agency", { id: "fixture-agency", userId: "diagnostic-owner-id", planId: "agency", status: "ACTIVE", grantedByAdminId: "admin-fixture", reason: null, version: 1, createdAt: new Date(), updatedAt: new Date() });
+    repo.complimentaryAccessGrants.set("fixture-unknown", { id: "fixture-unknown", userId: "diagnostic-owner-id", planId: "unknown" as Exclude<PlanId, "free">, status: "ACTIVE", grantedByAdminId: "admin-fixture", reason: null, version: 1, createdAt: new Date(), updatedAt: new Date() });
+    await repo.createCollection({ id: "diagnostic-collection", ownerId: "diagnostic-owner-id", name: "Diagnostic", visibility: "private", archived: false, mediaIds: [], createdAt: new Date() });
+    const ctx = { ...context(repo, "diagnostic-owner-id"), runtimeMode: "database" as const };
+    const detail = await getCollectionDetail(ctx, "diagnostic-collection");
+
+    assert.equal(detail.sharingManagement?.recipientLimit, 25, "the existing owner plan and DTO limit remain unchanged");
+    assert.equal(logs.length, 1);
+    const event = JSON.parse(logs[0]!) as Record<string, unknown>;
+    assert.deepEqual(event, {
+      event: "collection_sharing_entitlement_diagnostic",
+      runtimeMode: "database",
+      buildCommit: "d5840f3",
+      ownerSessionMatch: true,
+      activeComplimentaryGrantFound: true,
+      approvedPlanId: "agency",
+      resolvedEffectivePlanId: "pro",
+      recipientLimit: 25,
+    });
+    assert.equal(JSON.stringify(event).includes("diagnostic-owner-id"), false);
+    assert.equal(JSON.stringify(event).includes("fixture-agency"), false);
+
+    const unknownRepo = new MemoryRepository();
+    unknownRepo.complimentaryAccessGrants.set("fixture-only-unknown", { id: "fixture-only-unknown", userId: "unknown-only-owner", planId: "unknown" as Exclude<PlanId, "free">, status: "ACTIVE", grantedByAdminId: "admin-fixture", reason: null, version: 1, createdAt: new Date(), updatedAt: new Date() });
+    await unknownRepo.createCollection({ id: "unknown-only-collection", ownerId: "unknown-only-owner", name: "Unknown grant", visibility: "private", archived: false, mediaIds: [], createdAt: new Date() });
+    const unknownDetail = await getCollectionDetail({ ...context(unknownRepo, "unknown-only-owner"), runtimeMode: "database" }, "unknown-only-collection");
+    assert.equal(unknownDetail.sharingManagement?.recipientLimit, 0, "unrecognized grant plans do not change the existing effective entitlement");
+    const unknownEvent = JSON.parse(logs[1]!) as Record<string, unknown>;
+    assert.equal(unknownEvent["activeComplimentaryGrantFound"], true);
+    assert.equal(unknownEvent["approvedPlanId"], null, "unknown plan IDs are never reported as approved");
+  } finally {
+    console.info = originalInfo;
+    if (previousFlag === undefined) delete process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"];
+    else process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = previousFlag;
+    if (previousCommit === undefined) delete process.env["VERCEL_GIT_COMMIT_SHA"];
+    else process.env["VERCEL_GIT_COMMIT_SHA"] = previousCommit;
+  }
+});
+
+test("collection-sharing diagnostic query and logger failures do not affect the collection response", async () => {
+  const previousFlag = process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"];
+  const originalInfo = console.info;
+  const logs: string[] = [];
+  try {
+    process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = "true";
+    const repo = new MemoryRepository();
+    repo.razorpaySubscriptions.set("subscription-diagnostic-owner", {
+      userId: "diagnostic-owner", planId: "pro", interval: "weekly", status: "active", lastEventAt: 1,
+      currentPeriodEnd: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.createCollection({ id: "diagnostic-failure-collection", ownerId: "diagnostic-owner", name: "Diagnostic failure", visibility: "private", archived: false, mediaIds: [], createdAt: new Date() });
+    repo.listActiveComplimentaryGrantPlanIds = async () => { throw new Error("synthetic private database detail"); };
+    console.info = (message?: unknown) => { if (typeof message === "string") logs.push(message); };
+    const ctx = { ...context(repo, "diagnostic-owner"), runtimeMode: "database" as const };
+    assert.equal((await getCollectionDetail(ctx, "diagnostic-failure-collection")).sharingManagement?.recipientLimit, 25);
+    assert.equal(logs.length, 0, "raw query failures are swallowed without logging");
+
+    repo.listActiveComplimentaryGrantPlanIds = async () => [];
+    console.info = () => { throw new Error("synthetic logger failure"); };
+    assert.equal((await getCollectionDetail(ctx, "diagnostic-failure-collection")).sharingManagement?.recipientLimit, 25);
+  } finally {
+    console.info = originalInfo;
+    if (previousFlag === undefined) delete process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"];
+    else process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = previousFlag;
+  }
+});
+
+test("collection-sharing diagnostic requires the exact flag, database runtime, and owner branch", async () => {
+  const previousFlag = process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"];
+  const originalInfo = console.info;
+  const logs: string[] = [];
+  try {
+    console.info = (message?: unknown) => { if (typeof message === "string") logs.push(message); };
+    const repo = new MemoryRepository();
+    const owner = context(repo, "diagnostic-gate-owner");
+    await repo.createCollection({ id: "diagnostic-gate-collection", ownerId: "diagnostic-gate-owner", name: "Diagnostic gate", visibility: "private", archived: false, mediaIds: [], createdAt: owner.now });
+    repo.razorpaySubscriptions.set("subscription-diagnostic-gate-owner", {
+      userId: "diagnostic-gate-owner", planId: "pro", interval: "weekly", status: "active", lastEventAt: 1,
+      currentPeriodEnd: new Date("2027-01-01T00:00:00Z"),
+    });
+
+    process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = "TRUE";
+    await getCollectionDetail({ ...owner, runtimeMode: "database" }, "diagnostic-gate-collection");
+    process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = "true";
+    await getCollectionDetail({ ...owner, runtimeMode: "local" }, "diagnostic-gate-collection");
+
+    await repo.upsertGrant({ collectionId: "diagnostic-gate-collection", granteeId: "diagnostic-viewer", capabilities: ["view"], status: "active", expiresAt: null, grantedById: "diagnostic-gate-owner" });
+    await getCollectionDetail({ ...context(repo, "diagnostic-viewer"), runtimeMode: "database" }, "diagnostic-gate-collection");
+    assert.equal(logs.length, 0, "non-exact flag, non-database runtime and non-owner requests emit no diagnostic");
+  } finally {
+    console.info = originalInfo;
+    if (previousFlag === undefined) delete process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"];
+    else process.env["CLIPFORGE_COLLECTION_SHARING_DIAGNOSTIC"] = previousFlag;
   }
 });
 
