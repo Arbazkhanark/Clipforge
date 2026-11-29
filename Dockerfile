@@ -78,6 +78,9 @@ CMD ["node", "--import", "tsx", "scripts/run-media-verification-worker.ts"]
 FROM worker-runtime AS worker-media-cleanup
 CMD ["node", "--import", "tsx", "scripts/run-media-cleanup-worker.ts"]
 
+FROM worker-runtime AS worker-media-import
+CMD ["node", "--import", "tsx", "scripts/run-media-import-continuous-worker.ts"]
+
 FROM worker-runtime AS worker-media-replacement
 USER root
 # Replacement validates the promoted asset with ffprobe but does not render/transcode it.
@@ -95,6 +98,9 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 USER node
 CMD ["node", "--import", "tsx", "scripts/run-render-worker.ts"]
+
+FROM worker-runtime AS worker-subscription-continuation
+CMD ["node", "--import", "tsx", "scripts/run-subscription-continuation.ts"]
 
 FROM worker-runtime AS worker-instagram-publishing
 CMD ["node", "--import", "tsx", "scripts/run-publishing-worker.ts"]

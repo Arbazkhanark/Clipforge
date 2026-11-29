@@ -8,6 +8,7 @@ const adminPreviewServer = await readFile(new URL("../src/server/admin/admin-pre
 const pageCookies = await readFile(new URL("../src/server/auth/page-cookies.ts", import.meta.url), "utf8");
 const instagramPage = await readFile(new URL("../app/(app)/instagram/page.tsx", import.meta.url), "utf8");
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as {
+  scripts: Record<string, string>;
   dependencies: Record<string, string>;
   devDependencies: Record<string, string>;
 };
@@ -25,14 +26,17 @@ const workerRuntimeLock = JSON.parse(await readFile(new URL("../docker/worker-ru
 };
 const nextConfig = await readFile(new URL("../next.config.ts", import.meta.url), "utf8");
 const awsDockerPreparation = await readFile(new URL("../docs/AWS_DOCKER_PREPARATION.md", import.meta.url), "utf8");
+const mediaImportWorkerLauncher = await readFile(new URL("../scripts/run-media-import-continuous-worker.ts", import.meta.url), "utf8");
 
 test("production container targets map to the existing continuous-worker entrypoints", () => {
   for (const [target, entrypoint] of [
     ["worker-media-verification", "scripts/run-media-verification-worker.ts"],
     ["worker-media-cleanup", "scripts/run-media-cleanup-worker.ts"],
+    ["worker-media-import", "scripts/run-media-import-continuous-worker.ts"],
     ["worker-media-replacement", "scripts/run-media-replacement-worker.ts"],
     ["worker-render", "scripts/run-render-worker.ts"],
     ["worker-instagram-publishing", "scripts/run-publishing-worker.ts"],
+    ["worker-subscription-continuation", "scripts/run-subscription-continuation.ts"],
   ]) {
     assert.ok(dockerfile.includes(`AS ${target}`), `missing Docker target ${target}`);
     assert.ok(dockerfile.includes(`"${entrypoint}"`), `missing worker entrypoint ${entrypoint}`);
@@ -46,6 +50,32 @@ test("production container targets map to the existing continuous-worker entrypo
   assert.match(dockerfile, /AS build-deps[\s\S]*?apt-get install[^\n]*openssl/);
   assert.match(dockerfile, /AS runtime-base[\s\S]*?apt-get install[^\n]*openssl/);
   assert.ok(packageJson.dependencies.tsx, "tsx must be installed in production worker images");
+  assert.equal(packageJson.scripts["worker:media-import"], "node --import tsx scripts/run-media-import-continuous-worker.ts");
+  assert.equal(packageJson.scripts["worker:media-import:once"], "node --import tsx scripts/run-media-import-worker.ts");
+});
+
+test("continuous media import launcher uses the guarded persistent runtime and polls without a hot loop on errors", () => {
+  assert.match(mediaImportWorkerLauncher, /assertWorkerDatabaseIdentity\(\)/);
+  assert.match(mediaImportWorkerLauncher, /getRuntime\(\)/);
+  assert.match(mediaImportWorkerLauncher, /runtime\.mode !== "database"/);
+  assert.match(mediaImportWorkerLauncher, /media\.storage\.kind === "memory"/);
+  assert.match(mediaImportWorkerLauncher, /workerId = `media-import-\$\{randomUUID\(\)\}`/);
+  assert.match(mediaImportWorkerLauncher, /runNextMediaImportJob\(/);
+  assert.match(mediaImportWorkerLauncher, /runContinuousWorker\(/);
+  assert.match(mediaImportWorkerLauncher, /result === "idle" \? 2_000 : 0/);
+  assert.match(mediaImportWorkerLauncher, /dispose: \(\) => runtime\.dispose\?/);
+});
+
+test("subscription continuation target is an opt-in one-shot task without media processing binaries", () => {
+  const start = /FROM worker-runtime AS worker-subscription-continuation/;
+  const startIndex = dockerfile.search(start);
+  const nextIndex = dockerfile.indexOf("\nFROM ", startIndex + 1);
+  const target = startIndex < 0 ? "" : dockerfile.slice(startIndex, nextIndex < 0 ? undefined : nextIndex);
+  assert.match(target, /CMD \["node", "--import", "tsx", "scripts\/run-subscription-continuation\.ts"\]/);
+  assert.doesNotMatch(target, /apt-get install[^\n]*\b(?:ffmpeg|ffprobe)\b/);
+  assert.doesNotMatch(target, /CLIPFORGE_SUBSCRIPTION_CONTINUATION_ENABLED\s*=/);
+  assert.doesNotMatch(dockerfile, /CLIPFORGE_SUBSCRIPTION_CONTINUATION_ENABLED\s*=/);
+  assert.match(dockerfile, /CLIPFORGE_DEPLOYMENT_ENV=production/);
 });
 
 test("web target uses standalone Next output, non-root runtime and liveness health check", () => {
@@ -121,9 +151,11 @@ test("worker targets retain their required FFmpeg and ffprobe executables", () =
     ["web", /FROM runtime-base AS web/],
     ["worker-media-verification", /FROM worker-runtime AS worker-media-verification/],
     ["worker-media-cleanup", /FROM worker-runtime AS worker-media-cleanup/],
+    ["worker-media-import", /FROM worker-runtime AS worker-media-import/],
     ["worker-media-replacement", /FROM worker-runtime AS worker-media-replacement/],
     ["worker-render", /FROM worker-runtime AS worker-render/],
     ["worker-instagram-publishing", /FROM worker-runtime AS worker-instagram-publishing/],
+    ["worker-subscription-continuation", /FROM worker-runtime AS worker-subscription-continuation/],
   ] as const) {
     const startIndex = dockerfile.search(start);
     const nextIndex = dockerfile.indexOf("\nFROM ", startIndex + 1);
@@ -137,7 +169,7 @@ test("worker targets retain their required FFmpeg and ffprobe executables", () =
     assert.match(targets.get(name) ?? "", /! command -v ffmpeg/);
   }
   assert.match(targets.get("worker-render") ?? "", /apt-get install -y --no-install-recommends ffmpeg/);
-  for (const name of ["worker-media-cleanup", "worker-instagram-publishing"]) {
+  for (const name of ["worker-media-cleanup", "worker-media-import", "worker-instagram-publishing"]) {
     assert.doesNotMatch(targets.get(name) ?? "", /apt-get install[^\n]*ffmpeg/);
   }
 });

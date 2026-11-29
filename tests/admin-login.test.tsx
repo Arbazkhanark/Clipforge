@@ -22,7 +22,8 @@ const NOW = new Date("2026-11-08T12:00:00.000Z");
 const FAST_SCRYPT = { logN: 10, r: 8, p: 1 };
 const PASSWORD = "correct horse battery";
 
-async function fixture(role: "user" | "admin" = "user") {
+async function fixture(role: "user" | "admin" = "user", passwordAuthEnabled = true, adminPasswordAuthEnabled = true) {
+  let currentTime = NOW;
   const repository = new MemoryAuthRepository();
   const id = `${role}-user-id`;
   repository.users.set(id, {
@@ -31,17 +32,17 @@ async function fixture(role: "user" | "admin" = "user") {
   });
   let serial = 0;
   const auth = new AuthService({
-    repo: repository, email: new MemoryEmailOutbox(), limiter: new InMemoryRateLimiter(), now: () => NOW,
+    repo: repository, email: new MemoryEmailOutbox(), limiter: new InMemoryRateLimiter(), now: () => currentTime,
     newId: () => `session-${++serial}`,
-    config: { ...DEFAULT_AUTH_CONFIG("http://localhost:3000"), requireVerifiedEmail: false, scrypt: FAST_SCRYPT },
+    config: { ...DEFAULT_AUTH_CONFIG("http://localhost:3000"), requireVerifiedEmail: false, passwordAuthEnabled, adminPasswordAuthEnabled, scrypt: FAST_SCRYPT },
   });
   const runtime: Runtime = {
-    mode: "local", repo: new MemoryRepository(), auth, passwordAuthEnabled: true,
+    mode: "local", repo: new MemoryRepository(), auth, passwordAuthEnabled, adminPasswordAuthEnabled,
     currentUserId: async () => null,
     currentPrincipal: async (request) => auth.getSessionPrincipal(readSessionToken(request ? request.headers.get("cookie") : await readPageCookieHeader())),
-    newId: () => `runtime-${++serial}`, now: () => NOW,
+    newId: () => `runtime-${++serial}`, now: () => currentTime,
   };
-  return { auth, repository, runtime };
+  return { auth, repository, runtime, setNow: (value: Date) => { currentTime = value; } };
 }
 
 function postLogin(fields: Record<string, string>, origin = "http://localhost:3000", url = "http://localhost:3000/api/admin/login", host = new URL(url).host) {
@@ -73,15 +74,39 @@ test("admin login issues a secure session only after persisted admin role verifi
   const token = readSessionToken(cookie);
   assert.equal((await auth.getSessionPrincipal(token))?.role, "admin");
   assert.equal(response.headers.get("cache-control"), "no-store");
+  const invalidPassword = await adminLoginRoute(() => runtime)(postLogin({ email: "admin@example.test", password: "wrong password" }));
+  assert.equal(location(invalidPassword), "/admin/login?error=admin_login_failed");
+  assert.equal(invalidPassword.headers.get("set-cookie"), null);
 });
 
-test("admin password endpoint is unavailable when Google-only mode is active", async () => {
-  const { runtime } = await fixture("admin");
-  const disabled = { ...runtime, passwordAuthEnabled: false };
-  const response = await adminLoginRoute(() => disabled)(postLogin({ email: "admin@example.test", password: PASSWORD }));
+test("manual admin sessions retain logout and absolute-expiry behavior", async () => {
+  const { runtime, auth, setNow } = await fixture("admin");
+  const route = adminLoginRoute(() => runtime);
+  const login = () => route(postLogin({ email: "admin@example.test", password: PASSWORD }, "https://localhost:3000", "https://localhost:3000/api/admin/login"));
+  const loggedOutSession = readSessionToken((await login()).headers.get("set-cookie"));
+  assert.equal((await auth.getSessionPrincipal(loggedOutSession))?.role, "admin");
+  await auth.logout(loggedOutSession);
+  assert.equal(await auth.getSessionPrincipal(loggedOutSession), null);
+
+  const expiringSession = readSessionToken((await login()).headers.get("set-cookie"));
+  setNow(new Date(NOW.getTime() + 31 * 24 * 60 * 60 * 1000));
+  assert.equal(await auth.getSessionPrincipal(expiringSession), null);
+});
+
+test("admin-only password login works while ordinary-user password login remains disabled", async () => {
+  const { runtime } = await fixture("admin", false, true);
+  const userLogin = await runtime.auth!.login({ email: "admin@example.test", password: PASSWORD });
+  assert.deepEqual(userLogin, { ok: false, code: "password_auth_disabled" });
+  const userSignup = await runtime.auth!.register({ email: "new-user@example.test", password: PASSWORD });
+  assert.equal(userSignup.ok, false);
+  const response = await adminLoginRoute(() => runtime)(postLogin({ email: "admin@example.test", password: PASSWORD }));
   assert.equal(response.status, 303);
-  assert.match(location(response) ?? "", /admin_login_failed$/);
-  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(location(response), "/admin");
+  assert.match(response.headers.get("set-cookie") ?? "", /clipforge_session=/);
+  const denied = { ...runtime, adminPasswordAuthEnabled: false };
+  const disabledResponse = await adminLoginRoute(() => denied)(postLogin({ email: "admin@example.test", password: PASSWORD }));
+  assert.equal(location(disabledResponse), "/admin/login?error=admin_login_failed");
+  assert.equal(disabledResponse.headers.get("set-cookie"), null);
 });
 
 test("ordinary-user credentials and invalid credentials have identical generic responses and no session cookie", async () => {
@@ -97,24 +122,24 @@ test("ordinary-user credentials and invalid credentials have identical generic r
   assert.equal(location(invalid), location(ordinary));
   assert.equal(ordinary.headers.get("set-cookie"), null);
   assert.equal(invalid.headers.get("set-cookie"), null);
-  assert.ok([...repository.sessions.values()].every((session) => session.revokedAt !== null));
+  assert.equal(repository.sessions.size, 0);
   assert.ok(ordinaryDuration >= 240, `ordinary-user denial completed before the timing floor (${ordinaryDuration.toFixed(1)}ms)`);
   assert.ok(invalidDuration >= 240, `invalid credentials completed before the timing floor (${invalidDuration.toFixed(1)}ms)`);
   assert.equal(ordinary.headers.get("cache-control"), "no-store");
 });
 
-test("ordinary-user temporary session is revoked before the generic failure redirect", async () => {
+test("ordinary users are rejected before an admin session is created", async () => {
   const { runtime, repository } = await fixture("user");
   const response = await adminLoginRoute(() => runtime)(postLogin({ email: "user@example.test", password: PASSWORD }));
   assert.equal(response.headers.get("set-cookie"), null);
-  assert.equal(repository.sessions.size, 1);
-  assert.ok([...repository.sessions.values()][0]?.revokedAt instanceof Date);
+  assert.equal(repository.sessions.size, 0);
 });
 
-test("temporary-session revoke failure still returns the generic response and never issues a cookie", async () => {
-  const { runtime, repository } = await fixture("user");
+test("role lookup and revoke failures still return the generic response and never issue a cookie", async () => {
+  const { runtime, repository, auth } = await fixture("admin");
+  auth.getSessionPrincipal = async () => { throw new Error("simulated role lookup failure"); };
   repository.revokeSession = async () => { throw new Error("simulated private storage failure"); };
-  const response = await adminLoginRoute(() => runtime)(postLogin({ email: "user@example.test", password: PASSWORD }));
+  const response = await adminLoginRoute(() => runtime)(postLogin({ email: "admin@example.test", password: PASSWORD }));
   assert.equal(response.status, 303);
   assert.equal(location(response), "/admin/login?error=admin_login_failed");
   assert.equal(response.headers.get("set-cookie"), null);
@@ -226,7 +251,7 @@ test("admin routes redirect anonymous visitors to the private login and conceal 
   setPageCookieReaderForTests(async () => null);
   await assert.rejects(ProtectedAdminLayout({ children: "private" }), (error: unknown) => {
     const digest = (error as { digest?: string }).digest ?? "";
-    return digest.includes("307");
+    return digest.includes("307") && digest.includes("/admin/login");
   });
 
   const signedIn = await auth.login({ email: "user@example.test", password: PASSWORD });
@@ -236,17 +261,18 @@ test("admin routes redirect anonymous visitors to the private login and conceal 
   await assert.rejects(AdminOverviewPage(), (error: unknown) => (error as { digest?: string }).digest?.endsWith(";404"));
 });
 
-test("admin login page is separate, contains no public login links, and admin metadata disables indexing", async () => {
+test("admin login page is separate, offers no Google-only redirect, and admin metadata disables indexing", async () => {
   const { runtime } = await fixture("user");
-  setRuntimeForTests({ ...runtime, passwordAuthEnabled: false });
+  setRuntimeForTests({ ...runtime, passwordAuthEnabled: false, adminPasswordAuthEnabled: false });
   const page = await AdminLoginPage({ searchParams: Promise.resolve({}) });
   const html = renderToStaticMarkup(page);
-  assert.match(html, /href="\/login"/);
+  assert.doesNotMatch(html, /href="\/login"/);
+  assert.match(html, /Admin sign-in is unavailable right now/);
   assert.doesNotMatch(html, /action="\/api\/admin\/login"/);
   assert.doesNotMatch(html, /type="password"/);
   assert.deepEqual(adminMetadata.robots, { index: false, follow: false });
   assert.deepEqual(loginMetadata.robots, { index: false, follow: false });
-  assert.match(renderToStaticMarkup(<AdminLoginForm available={true} passwordAuthEnabled={true} flash={null} />), /Administrator sign in/);
+  assert.match(renderToStaticMarkup(<AdminLoginForm available={true} adminPasswordAuthEnabled={true} flash={null} />), /Super Admin sign-in/);
   assert.match(renderToStaticMarkup(<AdminLoginForm available={true} flash={null} />), /class="admin-login-card"/);
   assert.equal(shouldShowPublicSiteChrome("/admin/login"), false);
   assert.equal(shouldShowPublicSiteChrome("/admin/users"), false);

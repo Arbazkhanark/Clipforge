@@ -290,7 +290,7 @@ test("registration and sign-in copy matches database, local memory, and unconfig
   });
 });
 
-test("auth and admin pages render without SES while Google-only mode hides every password form", async () => {
+test("auth pages stay Google-only while admin login does not redirect to Google", async () => {
   await withoutDatabaseEnv(async () => {
     setRuntimeForTests(createLocalRuntime());
     try {
@@ -306,7 +306,8 @@ test("auth and admin pages render without SES while Google-only mode hides every
       for (const page of pages.slice(0, 5)) assert.match(page, /temporarily disabled/);
       assert.match(pages[0]!, /Google sign-in/);
       assert.match(pages[1]!, /Google sign-in/);
-      assert.match(pages[5]!, /Continue to Google sign-in/);
+      assert.match(pages[5]!, /Super Admin sign-in/);
+      assert.doesNotMatch(pages[5]!, /Continue to Google sign-in/);
     } finally { setRuntimeForTests(null); }
   });
 });

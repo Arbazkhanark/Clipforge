@@ -72,6 +72,8 @@ export interface Runtime {
   emailDelivery?: EmailDelivery;
   /** Email/password flows are off unless both explicit feature flags are enabled. */
   passwordAuthEnabled?: boolean;
+  /** Private administrator password sign-in; independent of ordinary user password auth. */
+  adminPasswordAuthEnabled?: boolean;
   /** In-process execution queue. Render job records are persisted by the repository in database mode. */
   renders?: RenderScheduler;
   /** One-use OAuth state backed by AuthToken (database mode) or memory (local mode). */
@@ -244,7 +246,7 @@ function guardAuthRepository(load: () => Promise<DatabaseServices>): AuthReposit
  * Normal database mode uses the explicitly configured S3 provider. An explicit local-disk provider is limited to
  * non-production development/test use. A database error stays an error; missing S3 config never falls back to disk or memory.
  */
-export function createDatabaseRuntime(connectionString: string, connect: DatabaseConnector = createPrismaClient, opts: { baseUrl?: string; scrypt?: ScryptParams; now?: () => Date; mediaDir?: string | null; storageEnvironment?: Environment; email?: ReturnType<typeof createEmailSetup>; emailEnabled?: boolean; passwordAuthEnabled?: boolean } = {}): Runtime {
+export function createDatabaseRuntime(connectionString: string, connect: DatabaseConnector = createPrismaClient, opts: { baseUrl?: string; scrypt?: ScryptParams; now?: () => Date; mediaDir?: string | null; storageEnvironment?: Environment; email?: ReturnType<typeof createEmailSetup>; emailEnabled?: boolean; passwordAuthEnabled?: boolean; adminPasswordAuthEnabled?: boolean } = {}): Runtime {
   const now = opts.now ?? (() => new Date());
   let ready: Promise<DatabaseServices> | null = null;
   let dbClient: PrismaClientLike | null = null;
@@ -282,8 +284,9 @@ export function createDatabaseRuntime(connectionString: string, connect: Databas
   const emailEnvironment = opts.storageEnvironment ?? process.env;
   const emailEnabled = opts.emailEnabled === true;
   const passwordAuthEnabled = emailEnabled && opts.passwordAuthEnabled === true;
+  const adminPasswordAuthEnabled = opts.adminPasswordAuthEnabled === true;
   const email = opts.email ?? createLazyEmailSetup(emailEnvironment, emailEnabled);
-  const config = { ...DEFAULT_AUTH_CONFIG(opts.baseUrl ?? emailEnvironment["CLIPFORGE_BASE_URL"] ?? "http://localhost:3000"), requireVerifiedEmail: email.requireVerifiedEmail, passwordAuthEnabled, ...(opts.scrypt ? { scrypt: opts.scrypt } : {}) };
+  const config = { ...DEFAULT_AUTH_CONFIG(opts.baseUrl ?? emailEnvironment["CLIPFORGE_BASE_URL"] ?? "http://localhost:3000"), requireVerifiedEmail: email.requireVerifiedEmail, passwordAuthEnabled, adminPasswordAuthEnabled, ...(opts.scrypt ? { scrypt: opts.scrypt } : {}) };
   const auth = new AuthService({ repo: authRepo, email: email.sender, limiter: new InMemoryRateLimiter(), now, newId: () => randomUUID(), config });
   const instagramOAuthStates = new AuthTokenInstagramOAuthStateStore(authRepo, () => randomUUID());
   const content = guardRepository(delegateRepository(async () => (await load()).content));
@@ -296,7 +299,7 @@ export function createDatabaseRuntime(connectionString: string, connect: Databas
   let openedMedia: Promise<MediaServices> | null = null;
   const loadMedia = () => (openedMedia ??= createMedia());
   return {
-    mode: "database", repo: content, auth, passwordAuthEnabled, outbox: email.outbox, emailDelivery: email.delivery, emailSender: email.sender, ...(email.configurationError ? { emailConfigurationError: email.configurationError } : {}), renders: createRenderScheduler(), instagramOAuthStates, ...(publishingMediaAccess ? { publishingMediaAccess } : {}), adminData: async () => guardAdminData((await load()).adminData),
+    mode: "database", repo: content, auth, passwordAuthEnabled, adminPasswordAuthEnabled, outbox: email.outbox, emailDelivery: email.delivery, emailSender: email.sender, ...(email.configurationError ? { emailConfigurationError: email.configurationError } : {}), renders: createRenderScheduler(), instagramOAuthStates, ...(publishingMediaAccess ? { publishingMediaAccess } : {}), adminData: async () => guardAdminData((await load()).adminData),
     now, newId: () => randomUUID(),
     // A supplied mediaDir is an explicit legacy test/development fallback. Normal app runtime
     // always uses the validated provider selected in the environment; it never falls back silently.
@@ -388,15 +391,16 @@ function demoMediaServices(): Promise<MediaServices> {
  * server MEMORY and disappears on restart, and "emails" go to an in-memory outbox. Data starts empty.
  * It exists so the real auth flow can be developed and tested without a database. It is not a production mode.
  */
-export function createLocalRuntime(opts: { baseUrl?: string; scrypt?: ScryptParams; now?: () => Date; media?: () => Promise<MediaServices | null>; emailEnabled?: boolean; passwordAuthEnabled?: boolean } = {}): Runtime {
+export function createLocalRuntime(opts: { baseUrl?: string; scrypt?: ScryptParams; now?: () => Date; media?: () => Promise<MediaServices | null>; emailEnabled?: boolean; passwordAuthEnabled?: boolean; adminPasswordAuthEnabled?: boolean } = {}): Runtime {
   const repo = new MemoryRepository(); const outbox = new MemoryEmailOutbox(); const now = opts.now ?? (() => new Date());
   const authRepository = new MemoryAuthRepository();
   const emailEnabled = opts.emailEnabled === true;
   const passwordAuthEnabled = emailEnabled && opts.passwordAuthEnabled === true;
-  const config = { ...DEFAULT_AUTH_CONFIG(opts.baseUrl ?? "http://localhost:3000"), requireVerifiedEmail: emailEnabled, passwordAuthEnabled, ...(opts.scrypt ? { scrypt: opts.scrypt } : {}) };
+  const adminPasswordAuthEnabled = opts.adminPasswordAuthEnabled === true;
+  const config = { ...DEFAULT_AUTH_CONFIG(opts.baseUrl ?? "http://localhost:3000"), requireVerifiedEmail: emailEnabled, passwordAuthEnabled, adminPasswordAuthEnabled, ...(opts.scrypt ? { scrypt: opts.scrypt } : {}) };
   const auth = new AuthService({ repo: authRepository, email: emailEnabled ? outbox : new UnavailableEmailSender(), limiter: new InMemoryRateLimiter(), now, newId: () => randomUUID(), config });
   return {
-    mode: "local", repo, auth, passwordAuthEnabled, outbox, emailDelivery: emailEnabled ? "outbox" : "unavailable", renders: createRenderScheduler(), instagramOAuthStates: new AuthTokenInstagramOAuthStateStore(authRepository, () => randomUUID()), now, newId: () => randomUUID(), media: opts.media ?? demoMediaServices,
+    mode: "local", repo, auth, passwordAuthEnabled, adminPasswordAuthEnabled, outbox, emailDelivery: emailEnabled ? "outbox" : "unavailable", renders: createRenderScheduler(), instagramOAuthStates: new AuthTokenInstagramOAuthStateStore(authRepository, () => randomUUID()), now, newId: () => randomUUID(), media: opts.media ?? demoMediaServices,
     // The cookie comes from the request when we have one (API routes); pages read it from Next.js's request headers.
     currentUserId: async (request) => auth.getSessionUserId(readSessionToken(request ? request.headers.get("cookie") : await readPageCookieHeader())),
     currentPrincipal: async (request) => auth.getSessionPrincipal(readSessionToken(request ? request.headers.get("cookie") : await readPageCookieHeader())),
@@ -408,15 +412,16 @@ export function getRuntime(env: Environment = process.env): Runtime {
   if (testOverride) return testOverride;
   const emailEnabled = env["CLIPFORGE_EMAIL_ENABLED"] === "true";
   const passwordAuthEnabled = emailEnabled && env["CLIPFORGE_PASSWORD_AUTH_ENABLED"] === "true";
+  const adminPasswordAuthEnabled = env["CLIPFORGE_ADMIN_PASSWORD_AUTH_ENABLED"] === "true";
   if (env["CLIPFORGE_LOCAL_AUTH"] === "true" && env["NODE_ENV"] !== "production") {
     const holder = globalThis as GlobalWithDemo;
-    holder.__clipforgeLocalRuntime ??= createLocalRuntime({ baseUrl: env["CLIPFORGE_BASE_URL"] ?? "http://localhost:3000", emailEnabled, passwordAuthEnabled });
+    holder.__clipforgeLocalRuntime ??= createLocalRuntime({ baseUrl: env["CLIPFORGE_BASE_URL"] ?? "http://localhost:3000", emailEnabled, passwordAuthEnabled, adminPasswordAuthEnabled });
     return holder.__clipforgeLocalRuntime;
   }
   const databaseUrl = env["DATABASE_URL"]?.trim();
   if (databaseUrl) {
     const holder = globalThis as GlobalWithDemo;
-    holder.__clipforgeDatabaseRuntime ??= createDatabaseRuntime(databaseUrl, databaseConnectorForTests ?? createPrismaClient, { storageEnvironment: env, emailEnabled, passwordAuthEnabled });
+    holder.__clipforgeDatabaseRuntime ??= createDatabaseRuntime(databaseUrl, databaseConnectorForTests ?? createPrismaClient, { storageEnvironment: env, emailEnabled, passwordAuthEnabled, adminPasswordAuthEnabled });
     return holder.__clipforgeDatabaseRuntime;
   }
   if (env["NODE_ENV"] === "production") {

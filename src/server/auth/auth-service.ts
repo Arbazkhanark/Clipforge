@@ -26,6 +26,8 @@ export interface AuthConfig {
   requireVerifiedEmail: boolean;
   /** Runtime override used to keep password-based flows unavailable in Google-only mode. */
   passwordAuthEnabled?: boolean;
+  /** Separate opt-in for the private, role-restricted Admin Console login. */
+  adminPasswordAuthEnabled?: boolean;
 }
 export const DEFAULT_AUTH_CONFIG = (baseUrl: string): AuthConfig => ({
   baseUrl, scrypt: DEFAULT_SCRYPT_PARAMS, sessionAbsoluteMs: 30 * 86_400_000, sessionIdleMs: 7 * 86_400_000,
@@ -109,7 +111,17 @@ export class AuthService {
   }
 
   async login(input: { email: unknown; password: unknown; ip?: string | null }): Promise<LoginResult> {
-    if (this.deps.config.passwordAuthEnabled === false) return { ok: false, code: "password_auth_disabled" };
+    return this.passwordLogin(input, "user");
+  }
+
+  /** Admin-only password flow. It remains independent of the normal-user password flag. */
+  async loginAdmin(input: { email: unknown; password: unknown; ip?: string | null }): Promise<LoginResult> {
+    return this.passwordLogin(input, "admin");
+  }
+
+  private async passwordLogin(input: { email: unknown; password: unknown; ip?: string | null }, purpose: "user" | "admin"): Promise<LoginResult> {
+    if (purpose === "user" && this.deps.config.passwordAuthEnabled === false) return { ok: false, code: "password_auth_disabled" };
+    if (purpose === "admin" && this.deps.config.adminPasswordAuthEnabled !== true) return { ok: false, code: "password_auth_disabled" };
     const { repo, limiter, config } = this.deps; const now = this.deps.now();
     const email = typeof input.email === "string" ? normaliseEmail(input.email) : "";
     const password = typeof input.password === "string" ? input.password : "";
@@ -120,6 +132,7 @@ export class AuthService {
     // Always do one hash comparison, even when the account does not exist.
     const passwordOk = await verifyPassword(password, user?.passwordHash ?? (await this.dummyHash));
     if (!user || !user.passwordHash || !passwordOk) { for (const key of keys) limiter.recordFailure(key, now); return { ok: false, code: "invalid_credentials" }; }
+    if (purpose === "admin" && user.role !== "admin") { for (const key of keys) limiter.recordFailure(key, now); return { ok: false, code: "invalid_credentials" }; }
     if (config.requireVerifiedEmail && !user.emailVerifiedAt) return { ok: false, code: "email_not_verified" };
     if (await repo.isUserSuspended(user.id)) return { ok: false, code: "account_suspended" };
 

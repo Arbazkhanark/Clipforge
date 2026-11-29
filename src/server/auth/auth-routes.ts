@@ -102,7 +102,7 @@ export const adminLoginRoute = (runtime: RuntimeProvider = getRuntime) => async 
   }
 
   const rt = runtime();
-  if (!rt.auth || rt.passwordAuthEnabled !== true) return failure();
+  if (!rt.auth || rt.adminPasswordAuthEnabled !== true) return failure();
   let temporarySessionToken: string | null = null;
   try {
     const fields = await readUrlEncoded(request);
@@ -110,7 +110,7 @@ export const adminLoginRoute = (runtime: RuntimeProvider = getRuntime) => async 
     const passwords = fields.getAll("password");
     if (emails.length !== 1 || passwords.length !== 1 || !emails[0]?.trim() || emails[0].length > 320 || !passwords[0] || passwords[0].length > 1024) return failure();
 
-    const result = await rt.auth.login({ email: emails[0], password: passwords[0], ip: clientIpForRateLimit(request) });
+    const result = await rt.auth.loginAdmin({ email: emails[0], password: passwords[0], ip: clientIpForRateLimit(request) });
     if (!result.ok) return failure();
     temporarySessionToken = result.sessionToken;
 

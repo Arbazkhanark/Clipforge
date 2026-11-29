@@ -1,7 +1,7 @@
 import { FlashMessage } from "../FlashMessage.tsx";
 import type { Flash } from "../../server/flash.ts";
 
-export function AdminLoginForm({ available, flash, passwordAuthEnabled = false }: { available: boolean; flash: Flash | null; passwordAuthEnabled?: boolean }) {
+export function AdminLoginForm({ available, flash, adminPasswordAuthEnabled = false }: { available: boolean; flash: Flash | null; adminPasswordAuthEnabled?: boolean }) {
   return (
     <div className="admin-login-page">
       <section aria-labelledby="admin-login-title" className="admin-login-card">
@@ -11,13 +11,13 @@ export function AdminLoginForm({ available, flash, passwordAuthEnabled = false }
         </div>
         <div className="admin-login-intro">
           <p className="admin-login-eyebrow">PRIVATE WORKSPACE</p>
-          <h1 id="admin-login-title">Administrator sign in</h1>
+          <h1 id="admin-login-title">Super Admin sign-in</h1>
           <p>Sign in with your ClipForge administrator account to continue.</p>
         </div>
         <FlashMessage flash={flash} />
-        {!passwordAuthEnabled && <p role="status" className="admin-login-unavailable">Email and password admin sign-in is disabled. Use your Google account; administrator access still requires the existing admin role. <a href="/login">Continue to Google sign-in</a>.</p>}
-        {passwordAuthEnabled && !available && <p role="status" className="admin-login-unavailable">Admin sign-in is unavailable right now.</p>}
-        {passwordAuthEnabled && <form className="admin-login-form" method="post" action={available ? "/api/admin/login" : "#"}>
+        {!adminPasswordAuthEnabled && <p role="status" className="admin-login-unavailable">Admin sign-in is unavailable right now.</p>}
+        {adminPasswordAuthEnabled && !available && <p role="status" className="admin-login-unavailable">Admin sign-in is unavailable right now.</p>}
+        {adminPasswordAuthEnabled && <form className="admin-login-form" method="post" action={available ? "/api/admin/login" : "#"}>
           <label className="admin-login-field">
             <span>Email address</span>
             <input type="email" name="email" autoComplete="username" maxLength={320} required />
