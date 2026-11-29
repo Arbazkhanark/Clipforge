@@ -75,23 +75,35 @@ export function CompositionLayerManager({ initialLayers, sourceId, assets, formI
   return <section className="composition-panel" aria-labelledby="composition-heading">
     <input type="hidden" name="layers" value={JSON.stringify(layers)} readOnly />
     <input type="hidden" name="selectedLayer" value={selected?.id ?? "main-source"} readOnly />
-    <header><div><span className="editor-eyebrow">COMPOSITION</span><h3 id="composition-heading">Layers</h3><p>Arrange video, image, GIF and logo assets on your canvas.</p></div><span className="badge">{layers.length}/12</span></header>
+    <header className="composition-panel-header"><p id="composition-heading">Add and arrange video, image, GIF and logo layers.</p><span className="badge" aria-label={`${layers.length} of 12 layers`}>{layers.length}/12</span></header>
     <label className="editor-control">Add from Media Library<select aria-label="Add media layer" value="" onChange={(event: { currentTarget: HTMLSelectElement }) => { add(event.currentTarget.value); event.currentTarget.value = ""; }} disabled={layers.length >= 12}><option value="">Choose an asset…</option>{assets.filter((asset) => asset.id !== sourceId && asset.status === "active").map((asset) => <option key={asset.id} value={asset.id}>{asset.kind === "video" ? "Video" : asset.mimeType === "image/gif" ? "GIF" : "Image"} · {asset.title}</option>)}</select></label>
     <ol className="composition-layer-list">{layers.map((layer, index) => {
       const asset = assets.find((item) => item.id === layer.mediaId);
       const thumbnail = asset?.kind === "image" ? `/api/media/file?id=${encodeURIComponent(asset.id)}&variant=preview` : asset?.hasThumbnail ? `/api/media/file?id=${encodeURIComponent(asset.id)}&variant=thumbnail` : null;
-      return <li key={layer.id} className={selected?.id === layer.id ? "is-selected" : ""}>
-      <button type="button" className="composition-layer-select" onClick={() => setSelectedId(layer.id)}><span className="composition-layer-thumbnail" aria-hidden="true">{thumbnail ? <img src={thumbnail} alt="" onError={(event: { currentTarget: HTMLImageElement }) => { event.currentTarget.hidden = true; }} /> : layer.kind === "video" ? "▶" : layer.kind === "gif" ? "GIF" : "▧"}</span><span><strong>{layer.name}</strong><small>{layer.role} · {layer.kind}</small></span></button>
-      <button type="button" aria-label={`${layer.visible ? "Hide" : "Show"} ${layer.name}`} onClick={() => update(layer.id, { visible: !layer.visible })}>{layer.visible ? "◉" : "○"}</button>
-      <button type="button" aria-label={`${layer.locked ? "Unlock" : "Lock"} ${layer.name}`} onClick={() => update(layer.id, { locked: !layer.locked })}>{layer.locked ? "🔒" : "◇"}</button>
-      <button type="button" aria-label={`Move ${layer.name} up`} disabled={index === layers.length - 1} onClick={() => reorder(index, index + 1)}>↑</button>
-      <button type="button" aria-label={`Move ${layer.name} down`} disabled={index === 0} onClick={() => reorder(index, index - 1)}>↓</button>
-      <button type="button" aria-label={`Send ${layer.name} to back`} disabled={index === 0} onClick={() => reorder(index, 0)}>⇤</button>
-      <button type="button" aria-label={`Bring ${layer.name} to front`} disabled={index === layers.length - 1} onClick={() => reorder(index, layers.length - 1)}>⇥</button>
-      <button type="button" aria-label={`Duplicate ${layer.name}`} disabled={layer.role === "main" || layers.length >= 12} onClick={() => duplicate(layer)}>⧉</button>
-      <button type="button" aria-label={`Delete ${layer.name}`} disabled={layer.role === "main"} onClick={() => remove(layer.id)}>×</button>
-    </li>})}</ol>
-    {selected && <fieldset className="composition-inspector"><legend>Selected layer · {selected.name}</legend>
+      return <li key={layer.id} className={`composition-layer-card${selected?.id === layer.id ? " is-selected" : ""}`}>
+        <div className="composition-layer-card-header">
+          <button type="button" className="composition-layer-select" aria-pressed={selected?.id === layer.id} onClick={() => setSelectedId(layer.id)}>
+            <span className="composition-layer-thumbnail" aria-hidden="true">{thumbnail ? <img src={thumbnail} alt="" onError={(event: { currentTarget: HTMLImageElement }) => { event.currentTarget.hidden = true; }} /> : layer.kind === "video" ? "▶" : layer.kind === "gif" ? "GIF" : "▧"}</span>
+            <span className="composition-layer-title"><strong title={layer.name}>{layer.name}</strong><small>{layer.role === "main" ? "Main video" : layer.role === "background" ? "Background" : layer.role === "logo" ? "Logo / branding" : "Overlay"} · {layer.kind.toUpperCase()}</small></span>
+          </button>
+          <div className="composition-layer-tools" aria-label={`${layer.name} controls`}>
+            <button type="button" className="composition-tool-toggle" aria-label={`${layer.visible ? "Hide" : "Show"} ${layer.name}`} aria-pressed={layer.visible} title={layer.visible ? "Hide layer" : "Show layer"} onClick={() => update(layer.id, { visible: !layer.visible })}>{layer.visible ? "◉ Visible" : "○ Hidden"}</button>
+            <button type="button" className="composition-tool-toggle" aria-label={`${layer.locked ? "Unlock" : "Lock"} ${layer.name}`} aria-pressed={layer.locked} title={layer.locked ? "Unlock layer" : "Lock layer"} onClick={() => update(layer.id, { locked: !layer.locked })}>{layer.locked ? "🔒 Locked" : "◇ Lock"}</button>
+            <button type="button" className="composition-tool-icon" aria-label={`Duplicate ${layer.name}`} title="Duplicate layer" disabled={layer.role === "main" || layers.length >= 12} onClick={() => duplicate(layer)}>Duplicate</button>
+            <button type="button" className="composition-tool-icon composition-tool-delete" aria-label={`Delete ${layer.name}`} title="Delete layer" disabled={layer.role === "main"} onClick={() => remove(layer.id)}>Delete</button>
+          </div>
+        </div>
+        <div className="composition-layer-order">
+          <span className="composition-layer-order-label">Stack order</span>
+          <div className="composition-layer-order-controls">
+            <button type="button" aria-label={`Send ${layer.name} to back`} title="Send to back" disabled={index === 0} onClick={() => reorder(index, 0)}>To back</button>
+            <button type="button" aria-label={`Move ${layer.name} down`} title="Move down one layer" disabled={index === 0} onClick={() => reorder(index, index - 1)}>Down</button>
+            <button type="button" aria-label={`Move ${layer.name} up`} title="Move up one layer" disabled={index === layers.length - 1} onClick={() => reorder(index, index + 1)}>Up</button>
+            <button type="button" aria-label={`Bring ${layer.name} to front`} title="Bring to front" disabled={index === layers.length - 1} onClick={() => reorder(index, layers.length - 1)}>To front</button>
+          </div>
+        </div>
+      </li>})}</ol>
+    {selected && <fieldset className="composition-inspector"><legend>Layer settings</legend>
       <div className="editor-control"><label htmlFor="layer-name">Layer name</label><input id="layer-name" value={selected.name} maxLength={80} disabled={selected.locked} onChange={(event: { currentTarget: HTMLInputElement }) => update(selected.id, { name: event.currentTarget.value })} /></div>
       <div className="editor-two-column"><label className="editor-control">Stack role<select value={selected.role} disabled={selected.role === "main" || selected.locked} onChange={(event: { currentTarget: HTMLSelectElement }) => update(selected.id, { role: event.currentTarget.value as CompositionLayer["role"] })}><option value="background">Background media</option><option value="overlay">Overlay</option><option value="logo">Logo / branding</option>{selected.role === "main" && <option value="main">Main video</option>}</select></label><label className="editor-control">Fit<select value={selected.fit} disabled={selected.locked} onChange={(event: { currentTarget: HTMLSelectElement }) => update(selected.id, { fit: event.currentTarget.value as CompositionLayer["fit"] })}><option value="contain">Contain</option><option value="cover">Cover</option></select></label></div>
       {selected.role !== "main" && <label className="editor-control">Replace layer media<select aria-label="Replace layer media" value={selected.mediaId} disabled={selected.locked} onChange={(event: { currentTarget: HTMLSelectElement }) => { const asset = assets.find((item) => item.id === event.currentTarget.value); if (asset) update(selected.id, { mediaId: asset.id, kind: asset.mimeType === "image/gif" ? "gif" : asset.kind, name: asset.title }); }}><option value={selected.mediaId}>{selected.name}</option>{assets.filter((asset) => asset.id !== sourceId && asset.status === "active" && asset.id !== selected.mediaId).map((asset) => <option key={asset.id} value={asset.id}>{asset.kind === "video" ? "Video" : asset.mimeType === "image/gif" ? "GIF" : "Image"} · {asset.title}</option>)}</select></label>}

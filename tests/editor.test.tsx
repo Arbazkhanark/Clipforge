@@ -91,6 +91,9 @@ test("composition layer manager exposes add, select, duplicate, order, visibilit
   const assets = [{ id: "overlay", title: "Sticker", kind: "image" as const, mimeType: "image/png", sizeBytes: 1000, durationMs: null, status: "active" as const, validation: "verified" as const, hasThumbnail: true, width: 200, height: 100 }, { id: "second-video", title: "Cutaway", kind: "video" as const, mimeType: "video/mp4", sizeBytes: 2000, durationMs: 1000, status: "active" as const, validation: "verified" as const, hasThumbnail: true, width: 200, height: 100 }];
   const page = html(<CompositionLayerManager initialLayers={[overlay]} sourceId="v1" assets={assets} formId="editor-form" />);
   for (const text of ["Add from Media Library", "Sticker", "Move Sticker up", "Send Sticker to back", "Bring Sticker to front", "Layer name", "Lock width/height ratio", "Center X", "Width", "Opacity", "Border thickness"]) assert.ok(page.includes(text), text);
+  for (const text of ["Stack order", "◉ Visible", "◇ Lock", "Duplicate", "Delete", "Layer settings"]) assert.ok(page.includes(text), text);
+  assert.ok(page.includes('class="composition-layer-card is-selected"'));
+  assert.ok(!page.includes("Selected layer · Sticker"), "long asset names should not be used as the inspector legend");
   assert.ok(page.includes('name="layers"') && page.includes('name="selectedLayer"'));
   assert.ok(page.includes('aria-label="Replace layer media"'));
   assert.ok(page.includes('value="second-video"'), "an overlay can be replaced with another owned asset");
