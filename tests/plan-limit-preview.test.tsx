@@ -61,15 +61,18 @@ test("isolated preview shows deterministic Free plan cycle limit and stays withi
   });
 });
 
-test("plan comparison preview renders catalog plans, highlights Creator, and mounts no checkout actions", async () => {
+test("plan comparison preview renders current weekly plans, highlights Creator, and mounts no checkout actions", async () => {
   await withPreviewEnv(async () => {
     const out = html(await PlanLimitPreviewPage({ searchParams: Promise.resolve({ state: "plans" }) }));
-    for (const plan of ["free", "creator", "pro", "agency"]) assert.ok(out.includes(`data-plan="${plan}"`));
+    for (const plan of ["creator", "pro"]) assert.ok(out.includes(`data-plan="${plan}"`));
+    for (const plan of ["free", "agency"]) assert.ok(!out.includes(`data-plan="${plan}"`));
     assert.ok(out.includes('data-plan="creator" data-resolves-cycle-limit="true"'));
     assert.ok(out.includes("Fits your cycle usage"));
     assert.ok(out.includes("Checkout is disabled in this visual preview."));
     assert.ok(!out.includes("checkout-actions"));
+    assert.ok(!out.includes("Per month"));
     assert.ok(out.includes('href="/plan-limit-preview?state=normal"'));
+    assert.ok(out.includes('aria-current="page">Upgrade plans</a>'));
   });
 });
 

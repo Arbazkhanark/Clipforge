@@ -41,25 +41,29 @@ import { runWithNextRequestScope } from "./helpers/next-request-scope.ts";
 
 const html = (node: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(node);
 
-test("pricing table shows the exact agreed prices for every plan, weekly and monthly", () => {
+test("pricing table shows only the two current weekly plans and their exact prices", () => {
   const out = html(<PricingTable />);
-  for (const price of ["₹0", "₹499", "₹1,999", "₹999", "₹3,999", "₹1,499", "₹5,999"]) assert.ok(out.includes(price), `missing ${price}`);
-  for (const plan of ["free", "creator", "pro", "agency"]) assert.ok(out.includes(`data-plan="${plan}"`));
-  // Creator keeps basic sharing + direct use + Mix/Unmix; advanced is for Pro/Agency.
+  for (const price of ["₹499", "₹999"]) assert.ok(out.includes(price), `missing ${price}`);
+  for (const plan of ["creator", "pro"]) assert.ok(out.includes(`data-plan="${plan}"`));
+  for (const plan of ["free", "agency"]) assert.ok(!out.includes(`data-plan="${plan}"`));
+  for (const legacyPrice of ["₹1,999", "₹3,999", "₹1,499", "₹5,999"]) assert.ok(!out.includes(legacyPrice), `legacy price shown: ${legacyPrice}`);
+  assert.ok(out.includes("7 days free"));
+  // Creator keeps basic sharing + direct use + Mix/Unmix; advanced is Pro-only.
   assert.match(out, /data-plan="creator"[\s\S]*Basic sharing, direct use of shared videos, Mix\/Unmix/);
   assert.match(out, /data-plan="pro"[\s\S]*Advanced sharing/);
 });
 
-test("pricing: separate renewal choices are disabled until sandbox configuration is ready", () => {
+test("pricing: weekly renewal choices are disabled until billing configuration is ready", () => {
   const out = html(<PricingTable />);
   assert.ok(out.includes("Checkout stays unavailable until the relevant payment configuration is complete."));
-  assert.equal((out.match(/disabled/g) ?? []).length, 15);
+  assert.equal((out.match(/disabled/g) ?? []).length, 4);
   assert.ok(out.includes("type=\"checkbox\""));
-  assert.ok(out.includes("No automatic deductions"));
+  assert.ok(out.includes("one-time"));
   assert.ok(!out.includes("Choose Pro"));
   const enabled = html(<PricingTable subscriptionPurchasable={true} manualPurchasable={true} />);
-  assert.ok(enabled.includes("Subscribe monthly"));
-  assert.ok(enabled.includes("Pay once monthly"));
+  assert.ok(enabled.includes("Start weekly subscription"));
+  assert.match(enabled, /Pay ₹499 once for 7 days/);
+  assert.ok(!enabled.includes("monthly") || enabled.includes("processing minutes / month"));
 });
 
 test("usage meter: ok / warning / over states, formatted storage, and the monthly reset notice", () => {
@@ -251,7 +255,9 @@ test("pages render: home is honest, pricing uses the catalog, layout is accessib
   assert.ok(home.includes("You Focus on Creating."));
   assert.ok(home.includes("We do not publish invented reviews or customer counts."));
   assert.ok(!/trusted by|\d+\+ (creators|users)/i.test(home));
-  assert.ok(html(await PricingPage({})).includes("₹3,999"));
+  const pricing = html(await PricingPage({}));
+  assert.ok(pricing.includes("₹499")); assert.ok(pricing.includes("₹999"));
+  assert.ok(!pricing.includes("₹3,999")); assert.ok(!pricing.includes("data-plan=\"agency\""));
   await withoutDatabaseEnv(async () => {
     setRuntimeForTests(null);
     const layout = html(await runWithNextRequestScope(() => RootLayout({ children: <p>child</p> })));

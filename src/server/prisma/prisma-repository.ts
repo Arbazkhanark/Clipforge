@@ -10,7 +10,7 @@
 // operations then touch Subscription/intent/payment rows; grant/redemption rows and lifecycle/audit rows
 // are written afterward. Never acquire a User lock after locking one of these rows.
 import { applySubscriptionEvent, effectivePlanId, type SubscriptionState, type SubscriptionStatus } from "../../lib/billing/subscription-state.ts";
-import { getPlan, type PlanId } from "../../lib/billing/catalog.ts";
+import { getPlan, isCurrentPaidPlanId, type PlanId } from "../../lib/billing/catalog.ts";
 import { parseEditingSettings } from "../../lib/domain/editing-settings.ts";
 import { randomUUID } from "node:crypto";
 import type { CaptionRevision } from "../../lib/domain/caption-cover-updates.ts";
@@ -801,8 +801,8 @@ export class PrismaRepository implements Repository {
   private razorpayIntentFromRow(row: Record<string, unknown>): RazorpaySubscriptionIntentRecord {
     return { id: String(row["id"]), userId: String(row["userId"]), idempotencyKey: String(row["idempotencyKey"]), autoRenewConsentAt: row["autoRenewConsentAt"] as Date | null, autoRenewConsentVersion: row["autoRenewConsentVersion"] as string | null, providerSubscriptionId: row["providerSubscriptionId"] as string | null, providerPlanId: String(row["providerPlanId"]), checkoutUrl: row["checkoutUrl"] as string | null, planId: row["planId"] as PlanId, interval: row["interval"] as "weekly" | "monthly", amountPaise: row["amountPaise"] === null ? null : Number(row["amountPaise"]), currency: "INR", status: row["status"] as RazorpayIntentStatus, errorCategory: row["errorCategory"] as string | null, createdAt: row["createdAt"] as Date, updatedAt: row["updatedAt"] as Date };
   }
-  async reserveRazorpaySubscriptionIntent(input: ReserveRazorpaySubscriptionIntentInput): Promise<{ status: "created" | "existing" | "conflict"; intent?: RazorpaySubscriptionIntentRecord }> {
-    if (input.planId === "free" || getPlan(input.planId).pricePaise[input.interval] !== input.amountPaise || !input.idempotencyKey || input.idempotencyKey.length > 128 || !(input.autoRenewConsentAt instanceof Date) || !input.autoRenewConsentVersion) return { status: "conflict" };
+  async reserveRazorpaySubscriptionIntent(input: ReserveRazorpaySubscriptionIntentInput): Promise<{ status: "created" | "existing" | "conflict"; intent?: RazorpaySubscriptionIntentRecord; trialEligible?: boolean }> {
+    if (!isCurrentPaidPlanId(input.planId) || input.interval !== "weekly" || getPlan(input.planId).pricePaise[input.interval] !== input.amountPaise || !input.idempotencyKey || input.idempotencyKey.length > 128 || !(input.autoRenewConsentAt instanceof Date) || !input.autoRenewConsentVersion) return { status: "conflict" };
     try { return await this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${input.userId} FOR UPDATE`;
       const old = await tx.razorpaySubscriptionIntent.findUnique({ where: { userId_idempotencyKey: { userId: input.userId, idempotencyKey: input.idempotencyKey } } });
@@ -812,18 +812,26 @@ export class PrismaRepository implements Repository {
       const grant = await tx.manualPlanAccess.findFirst({ where: { userId: input.userId, expiresAt: { gt: input.now } } });
       const current = await tx.subscription.findUnique({ where: { userId: input.userId } });
       if (other || manual || grant || (current && (["active", "pending", "authenticated", "created", "halted"].includes(String(current["status"])) || (current["status"] === "cancelled" && current["cancelAtPeriodEnd"] === true)) && (!current["currentPeriodEnd"] || current["currentPeriodEnd"] > input.now))) return { status: "conflict" };
+      // User-row locking serializes this durable first-subscription check with intent creation.
+      // Legacy subscriptions without a matching intent also consume trial eligibility.
+      const priorIntent = await tx.razorpaySubscriptionIntent.findFirst({ where: { userId: input.userId }, select: { id: true } });
+      const trialEligible = !priorIntent && !current;
       const row = await tx.razorpaySubscriptionIntent.create({ data: { ...input, currency: "INR", status: "creating", providerSubscriptionId: null, checkoutUrl: null, errorCategory: null, createdAt: input.now, updatedAt: input.now } });
-      return { status: "created", intent: this.razorpayIntentFromRow(row) };
+      return { status: "created", intent: this.razorpayIntentFromRow(row), trialEligible };
     }); } catch (error) { if (isUniqueViolation(error)) return { status: "conflict" }; throw error; }
   }
-  async finishRazorpaySubscriptionIntent(input: { id: string; userId: string; status: RazorpayIntentStatus; providerSubscriptionId?: string; checkoutUrl?: string; errorCategory?: string; now: Date }): Promise<boolean> {
+  async finishRazorpaySubscriptionIntent(input: { id: string; userId: string; status: RazorpayIntentStatus; providerSubscriptionId?: string; checkoutUrl?: string; trialEndsAt?: number | null; errorCategory?: string; now: Date }): Promise<boolean> {
+    if (input.trialEndsAt !== undefined && input.trialEndsAt !== null && (!Number.isSafeInteger(input.trialEndsAt) || input.trialEndsAt <= Math.floor(input.now.getTime() / 1000))) return false;
     return this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${input.userId} FOR UPDATE`;
       const row = await tx.razorpaySubscriptionIntent.findUnique({ where: { id: input.id } });
       if (!row || row["userId"] !== input.userId || row["status"] !== "creating") return false;
       const updated = await tx.razorpaySubscriptionIntent.updateMany({ where: { id: input.id, userId: input.userId, status: "creating" }, data: { status: input.status, providerSubscriptionId: input.providerSubscriptionId ?? null, checkoutUrl: input.checkoutUrl ?? null, errorCategory: input.errorCategory ?? null, updatedAt: input.now } });
       if (updated.count !== 1) return false;
-      if (input.status === "created" && input.providerSubscriptionId) await tx.subscription.upsert({ where: { userId: input.userId }, create: { userId: input.userId, planId: row["planId"], interval: row["interval"], status: "created", razorpaySubscriptionId: input.providerSubscriptionId, lastEventAt: 0n, trialEndsAt: null, currentPeriodEnd: null, cancelAtPeriodEnd: false }, update: { planId: row["planId"], interval: row["interval"], status: "created", razorpaySubscriptionId: input.providerSubscriptionId, lastEventAt: 0n, trialEndsAt: null, currentPeriodEnd: null, cancelAtPeriodEnd: false } });
+      if (input.status === "created" && input.providerSubscriptionId) {
+        const trialEndsAt = input.trialEndsAt == null ? null : BigInt(input.trialEndsAt);
+        await tx.subscription.upsert({ where: { userId: input.userId }, create: { userId: input.userId, planId: row["planId"], interval: row["interval"], status: "created", razorpaySubscriptionId: input.providerSubscriptionId, lastEventAt: 0n, trialEndsAt, currentPeriodEnd: null, cancelAtPeriodEnd: false }, update: { planId: row["planId"], interval: row["interval"], status: "created", razorpaySubscriptionId: input.providerSubscriptionId, lastEventAt: 0n, trialEndsAt, currentPeriodEnd: null, cancelAtPeriodEnd: false } });
+      }
       return true;
     });
   }
@@ -884,7 +892,7 @@ export class PrismaRepository implements Repository {
     return { id: String(row["id"]), userId: String(row["userId"]), idempotencyKey: String(row["idempotencyKey"]), providerPaymentLinkId: row["providerPaymentLinkId"] as string | null, checkoutUrl: row["checkoutUrl"] as string | null, planId: row["planId"] as PlanId, interval: row["interval"] as "weekly" | "monthly", amountPaise: Number(row["amountPaise"]), currency: "INR", status: row["status"] as ManualIntentStatus, accessStartsAt: row["accessStartsAt"] as Date | null, accessEndsAt: row["accessEndsAt"] as Date | null, errorCategory: row["errorCategory"] as string | null, createdAt: row["createdAt"] as Date, updatedAt: row["updatedAt"] as Date };
   }
   async reserveManualPaymentIntent(input: { id: string; userId: string; idempotencyKey: string; planId: PlanId; interval: "weekly" | "monthly"; amountPaise: number; now: Date }): Promise<{ status: "created" | "existing" | "conflict"; intent?: ManualPaymentIntentRecord }> {
-    if (input.planId === "free" || getPlan(input.planId).pricePaise[input.interval] !== input.amountPaise || !input.idempotencyKey || input.idempotencyKey.length > 128) return { status: "conflict" };
+    if (!isCurrentPaidPlanId(input.planId) || input.interval !== "weekly" || getPlan(input.planId).pricePaise.weekly !== input.amountPaise || !input.idempotencyKey || input.idempotencyKey.length > 128) return { status: "conflict" };
     try { return await this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${input.userId} FOR UPDATE`;
       const old = await tx.manualPaymentIntent.findUnique({ where: { userId_idempotencyKey: { userId: input.userId, idempotencyKey: input.idempotencyKey } } });

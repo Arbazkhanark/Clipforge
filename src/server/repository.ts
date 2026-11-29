@@ -315,8 +315,8 @@ export interface Repository {
   getPlanIdForUser(userId: string, now?: Date): Promise<PlanId>;
   /** Stores an authenticated provider event and applies its status transition atomically and idempotently. */
   processRazorpaySubscriptionEvent(input: RazorpaySubscriptionEventInput): Promise<RazorpaySubscriptionEventResult>;
-  reserveRazorpaySubscriptionIntent(input: ReserveRazorpaySubscriptionIntentInput): Promise<{ status: "created" | "existing" | "conflict"; intent?: RazorpaySubscriptionIntentRecord }>;
-  finishRazorpaySubscriptionIntent(input: { id: string; userId: string; status: RazorpayIntentStatus; providerSubscriptionId?: string; checkoutUrl?: string; errorCategory?: string; now: Date }): Promise<boolean>;
+  reserveRazorpaySubscriptionIntent(input: ReserveRazorpaySubscriptionIntentInput): Promise<{ status: "created" | "existing" | "conflict"; intent?: RazorpaySubscriptionIntentRecord; trialEligible?: boolean }>;
+  finishRazorpaySubscriptionIntent(input: { id: string; userId: string; status: RazorpayIntentStatus; providerSubscriptionId?: string; checkoutUrl?: string; trialEndsAt?: number | null; errorCategory?: string; now: Date }): Promise<boolean>;
   getRazorpaySubscriptionIntent(userId: string, idempotencyKey: string): Promise<RazorpaySubscriptionIntentRecord | null>;
   getRazorpaySubscriptionIntentByProviderId(userId: string, providerSubscriptionId: string): Promise<RazorpaySubscriptionIntentRecord | null>;
   getRazorpaySubscriptionForOwner(userId: string): Promise<{ id: string; planId: PlanId; interval: "weekly" | "monthly"; status: SubscriptionStatus; razorpaySubscriptionId: string | null; currentPeriodEnd: Date | null; cancelAtPeriodEnd: boolean; trialEndsAt: number | null } | null>;

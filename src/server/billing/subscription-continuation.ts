@@ -2,6 +2,8 @@ import type { Repository, SubscriptionContinuationCandidate } from "../repositor
 import { RazorpayTestClient } from "./razorpay-client.ts";
 
 const CONTINUE_WHEN_REMAINING = 10;
+// Monthly remains here only to continue provider subscriptions created under the
+// legacy monthly offering. New subscriptions are weekly-only.
 const MAX_CYCLES_100_YEARS = { weekly: 5_217, monthly: 1_200 } as const;
 
 export type ContinuationResult = "not_due" | "extended" | "cancelled" | "already_handled" | "needs_manual_review";

@@ -102,7 +102,7 @@ export function ComplimentaryAccessAdmin() {
         <div className="admin-user-profile"><div><p className="admin-eyebrow">SELECTED USER</p><h3>{selectedUser.name || selectedUser.email}</h3><p>{selectedUser.email} · {selectedUser.id}</p></div><button type="button" disabled={busy} onClick={() => { setSelectedUser(null); setData(null); }}>Choose another user</button></div>
         <p className="admin-user-result-count">Current effective plan: <strong>{data ? data.currentPlan ?? "Unavailable" : busy ? "Loading…" : "Not loaded"}</strong></p>
         <div className="admin-user-filters">
-          <label>Complimentary plan<select value={planId} onChange={(event: ChangeEvent<HTMLSelectElement>) => setPlanId(event.currentTarget.value)}><option value="creator">Creator</option><option value="pro">Pro</option><option value="agency">Agency</option></select></label>
+          <label>Complimentary plan<select value={planId} onChange={(event: ChangeEvent<HTMLSelectElement>) => setPlanId(event.currentTarget.value)}><option value="creator">Creator · ₹499/week equivalent</option><option value="pro">Pro · ₹999/week equivalent</option></select></label>
           <label>Admin reason / note<input value={note} onChange={(event: ChangeEvent<HTMLInputElement>) => setNote(event.currentTarget.value)} maxLength={500} /></label>
           <button type="button" disabled={busy} onClick={grantAccess}>Grant Free Access</button>
           <button type="button" disabled={busy} onClick={() => void load()}>Refresh access and history</button>

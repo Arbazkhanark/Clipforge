@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Environment } from "../environment.ts";
-import { getPricePaise, isBillingInterval, isPlanId, type BillingInterval, type PlanId } from "../../lib/billing/catalog.ts";
+import { getPricePaise, isBillingInterval, isCurrentPaidPlanId, isPlanId, type BillingInterval, type PlanId } from "../../lib/billing/catalog.ts";
 import { verifyOrderPaymentSignature, verifySubscriptionPaymentSignature } from "../../lib/billing/razorpay-signature.ts";
 
 const API_ORIGIN = "https://api.razorpay.com/v1";
@@ -56,7 +56,7 @@ export class RazorpayTestClient {
 
   async createOrder(input: { ownerId: string; planId: string; interval: string }): Promise<RazorpayResult<RazorpayOrder>> {
     if (!this.config) return { ok: false, reason: "not_configured" };
-    if (!SAFE_ID.test(input.ownerId) || !isPlanId(input.planId) || input.planId === "free" || !isBillingInterval(input.interval)) return { ok: false, reason: "invalid_request" };
+    if (!SAFE_ID.test(input.ownerId) || !isCurrentPaidPlanId(input.planId) || input.interval !== "weekly") return { ok: false, reason: "invalid_request" };
     const receipt = `cf_${this.newId()}`.slice(0, 40);
     const amount = getPricePaise(input.planId, input.interval);
     const response = await this.request("/orders", {
@@ -72,7 +72,7 @@ export class RazorpayTestClient {
   }
 
   async createManualPaymentLink(input: { ownerId: string; intentId: string; planId: string; interval: string; amountPaise: number }): Promise<RazorpayResult<RazorpayPaymentLink>> {
-    if (!this.config || !SAFE_ID.test(input.ownerId) || !SAFE_ID.test(input.intentId) || !isPlanId(input.planId) || input.planId === "free" || !isBillingInterval(input.interval)) return { ok: false, reason: "invalid_request" };
+    if (!this.config || !SAFE_ID.test(input.ownerId) || !SAFE_ID.test(input.intentId) || !isCurrentPaidPlanId(input.planId) || input.interval !== "weekly") return { ok: false, reason: "invalid_request" };
     const catalogPrice = getPricePaise(input.planId, input.interval);
     // Full-price checkout still supplies the catalog amount. Discounted checkout may supply
     // a lower amount only from the durable server-validated intent snapshot.
@@ -106,27 +106,27 @@ export class RazorpayTestClient {
     return this.verifyManualPayment({ ...input, paymentId: captured.payment_id });
   }
 
-  async createSubscription(input: { ownerId: string; planId: string; interval: string }): Promise<RazorpayResult<RazorpaySubscription>> {
+  async createSubscription(input: { ownerId: string; planId: string; interval: string; startAt?: number }): Promise<RazorpayResult<RazorpaySubscription>> {
     if (!this.config) return { ok: false, reason: "not_configured" };
-    if (!SAFE_ID.test(input.ownerId) || !isPlanId(input.planId) || input.planId === "free" || !isBillingInterval(input.interval) || !this.config.subscriptionTotalCount) return { ok: false, reason: "invalid_request" };
+    if (!SAFE_ID.test(input.ownerId) || !isCurrentPaidPlanId(input.planId) || input.interval !== "weekly" || !this.config.subscriptionTotalCount || (input.startAt !== undefined && (!Number.isSafeInteger(input.startAt) || input.startAt <= 0))) return { ok: false, reason: "invalid_request" };
     const planId = this.config.subscriptionPlanIds[input.planId]?.[input.interval];
     if (!planId || !SAFE_ID.test(planId)) return { ok: false, reason: "not_configured" };
     const planResponse = await this.request(`/plans/${encodeURIComponent(planId)}`);
     if (!planResponse.ok) return planResponse;
     const plan = planResponse.value as { id?: unknown; period?: unknown; interval?: unknown; item?: { amount?: unknown; currency?: unknown } };
-    const expectedPeriod = input.interval === "weekly" ? "weekly" : "monthly";
-    if (plan.id !== planId || plan.period !== expectedPeriod || plan.interval !== 1 || plan.item?.amount !== getPricePaise(input.planId, input.interval) || plan.item?.currency !== "INR") return { ok: false, reason: "invalid_provider_response" };
+    if (plan.id !== planId || plan.period !== "weekly" || plan.interval !== 1 || plan.item?.amount !== getPricePaise(input.planId, input.interval) || plan.item?.currency !== "INR") return { ok: false, reason: "invalid_provider_response" };
     // The plan ID is a server configuration value, never accepted from a browser request.
     const response = await this.request("/subscriptions", {
       plan_id: planId,
       total_count: this.config.subscriptionTotalCount,
       quantity: 1,
       customer_notify: true,
+      ...(input.startAt === undefined ? {} : { start_at: input.startAt }),
       notes: { clipforge_owner: input.ownerId, clipforge_plan: input.planId, clipforge_interval: input.interval },
     });
     if (!response.ok) return response;
     const subscription = response.value as Partial<RazorpaySubscription>;
-    if (typeof subscription.id !== "string" || subscription.plan_id !== planId || typeof subscription.status !== "string") return { ok: false, reason: "invalid_provider_response" };
+    if (typeof subscription.id !== "string" || subscription.plan_id !== planId || typeof subscription.status !== "string" || (subscription.start_at !== undefined && subscription.start_at !== null && (!Number.isSafeInteger(subscription.start_at) || subscription.start_at <= 0))) return { ok: false, reason: "invalid_provider_response" };
     return { ok: true, value: subscription as RazorpaySubscription };
   }
 

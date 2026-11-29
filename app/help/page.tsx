@@ -5,7 +5,7 @@ export const metadata = publicPageMetadata({ title: "Help and FAQs", description
 
 const faqs = [
   ["What is ClipForge?", "ClipForge is a workspace for organizing short-form video, applying edits, preparing campaigns and tracking stored publishing states."],
-  ["Which plans are available?", "Free, Creator, Pro and Agency plans are listed from the central plan catalog. Check the Pricing page for current catalog prices and limits."],
+  ["Which paid plans are available?", "Creator and Pro are the two current paid plans, billed weekly. Eligible new subscribers get a 7-day trial. Check Pricing for current limits."],
   ["How does Instagram connection work?", "ClipForge uses official Meta authorization for eligible Instagram professional accounts. It does not ask for your Instagram password. Connection and publishing depend on permissions and server configuration."],
   ["What if a publishing attempt fails?", "Definite failures and uncertain outcomes are represented separately. An ambiguous result stays in manual review; ClipForge does not blindly retry a publish that may have succeeded."],
   ["How does video sharing work?", "Collection owners grant specific permissions. A shared reference keeps the source owner's ownership. Importing a copy is a separate action subject to permission and availability checks."],

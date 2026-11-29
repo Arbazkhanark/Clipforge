@@ -6,10 +6,17 @@ import type { Runtime } from "../src/server/runtime.ts";
 import type { PromotionRecord } from "../src/server/repository.ts";
 import { createFreeAccessCouponRedemptionRoute } from "../src/server/promotions/free-access-redemption.ts";
 import { FakePrismaClient } from "./helpers/fake-prisma.ts";
+import { POST as disabledRedemptionPost } from "../app/api/promotions/redeem/route.ts";
 
 const NOW = new Date("2026-11-08T12:00:00.000Z");
 const DAY = 86_400_000;
 const IDEM = "redeem-request-00000001";
+
+test("new public free-access coupon redemptions are disabled without initializing or writing a repository", async () => {
+  const response = await disabledRedemptionPost();
+  assert.equal(response.status, 410);
+  assert.deepEqual(await response.json(), { error: "coupon_redemption_disabled" });
+});
 
 function freeCoupon(id = "free-coupon", over: Partial<PromotionRecord> = {}): PromotionRecord {
   return {

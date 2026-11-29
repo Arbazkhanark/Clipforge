@@ -67,7 +67,7 @@ export default async function PlanLimitPreviewPage(props: { searchParams?: Promi
 
     {state === "plans" && <section className="plan-limit-preview-plans" aria-labelledby="preview-plans-heading">
       <div className="plan-limit-preview-plans-heading"><div><p className="cycle-limit-eyebrow">Mock plan: Free · 1 of 1 active cycles</p><h2 id="preview-plans-heading">Explore all plans</h2><p>The catalog-backed comparison highlights the first plan with enough cycle capacity. Checkout is not mounted in this preview.</p></div><a className="cycle-limit-secondary" href={stateHref("normal")}>← Back to Cycles</a></div>
-      <PricingTable currentPlanId="free" activeCyclesUsed={1} preferredInterval="monthly" previewOnly />
+      <PricingTable currentPlanId="free" activeCyclesUsed={1} previewOnly />
     </section>}
 
     {state === "expired" && <CycleLimitExperience

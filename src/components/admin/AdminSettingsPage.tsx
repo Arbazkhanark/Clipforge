@@ -32,7 +32,7 @@ export function AdminSettingsPage() {
       </section>)}
     </div>
     <section className="admin-settings-card admin-settings-plans"><div className="admin-settings-card-heading"><div><h2>Current plan catalog</h2><p>Application constants used by the existing plan and checkout code.</p></div><span>Source: code catalog</span></div>
-      <div className="admin-user-table-wrap"><table className="admin-user-table"><thead><tr><th>Plan</th><th>Weekly</th><th>Monthly</th><th>Connected accounts</th><th>Storage</th><th>Active campaigns</th></tr></thead><tbody>{settings.plans.map((plan) => <tr key={plan.id}><td>{plan.name}</td><td>{plan.weekly}</td><td>{plan.monthly}</td><td>{plan.connectedAccounts}</td><td>{plan.storageGiB} GiB</td><td>{plan.activeCampaigns}</td></tr>)}</tbody></table></div>
+      <div className="admin-user-table-wrap"><table className="admin-user-table"><thead><tr><th>Current paid plan</th><th>Weekly</th><th>Connected accounts</th><th>Storage</th><th>Active campaigns</th></tr></thead><tbody>{settings.plans.map((plan) => <tr key={plan.id}><td>{plan.name}</td><td>{plan.weekly}</td><td>{plan.connectedAccounts}</td><td>{plan.storageGiB} GiB</td><td>{plan.activeCampaigns}</td></tr>)}</tbody></table></div>
       <small>These are configured plan rules, not proof of any user’s current entitlement. No settings can be edited here.</small>
     </section>
   </AdminShell>;

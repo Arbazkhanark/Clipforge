@@ -71,7 +71,7 @@ test("webhook + state machine: duplicates and out-of-order deliveries are harmle
 test("trial: 7 days via a future start_at; entitlements only while the trial lasts and only after authorisation", () => {
   assert.equal(TRIAL_DAYS, 7);
   assert.equal(trialStartAtUnix(1_000_000), 1_000_000 + 7 * 86_400);
-  const trial: SubscriptionState = { planId: "creator", interval: "monthly", status: "authenticated", lastEventAt: 1, processedEventIds: [], trialEndsAt: 2_000_000 };
+  const trial: SubscriptionState = { planId: "creator", interval: "weekly", status: "authenticated", lastEventAt: 1, processedEventIds: [], trialEndsAt: 2_000_000 };
   assert.equal(hasPaidEntitlements(trial, 1_999_999), true);
   assert.equal(effectivePlanId(trial, 1_999_999), "creator");
   assert.equal(hasPaidEntitlements(trial, 2_000_000), false);      // trial over, not yet charged/active
@@ -82,5 +82,5 @@ test("trial: 7 days via a future start_at; entitlements only while the trial las
 });
 
 test("trial disclosure states length, auth payment + refund, renewal and cancellation", () => {
-  for (const text of ["7 days", "₹5", "refunded", "every billing period", "cancel"]) assert.ok(TRIAL_DISCLOSURE.includes(text), text);
+  for (const text of ["account history", "eligible", "7 days", "₹5", "refunded", "every 7 days", "cancel"]) assert.ok(TRIAL_DISCLOSURE.includes(text), text);
 });

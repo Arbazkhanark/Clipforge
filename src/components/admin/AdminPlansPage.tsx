@@ -1,4 +1,4 @@
-import { PLAN_CATALOG, PLAN_IDS, BILLING_INTERVALS, formatPaiseAsRupees } from "../../lib/billing/catalog.ts";
+import { CURRENT_PAID_PLAN_IDS, PLAN_CATALOG, PLAN_IDS, formatPaiseAsRupees } from "../../lib/billing/catalog.ts";
 import type { PlanDefinition } from "../../lib/billing/catalog.ts";
 import { AdminShell } from "./AdminShell.tsx";
 import { getRuntime } from "../../server/runtime.ts";
@@ -61,11 +61,11 @@ export async function renderAdminPlansPage(searchParams: Promise<SearchParams>) 
     <div className="admin-billing-notice"><strong>Configuration and access are different facts</strong><span>Plan features and prices below come from the application catalog. They are not proof that a user currently has those features. User access is resolved separately from stored records; verified admins can manage permanent complimentary grants in the dedicated Complimentary access section.</span></div>
     <section className="admin-plan-catalog" aria-label="Configured plan catalog">
       <div className="admin-user-section"><h2>Application-configured plan definitions</h2><p>Source: server plan catalog. This configuration is not stored in the database and may differ from historical user agreements.</p></div>
-      <div className="admin-plan-grid">{PLAN_IDS.map((id) => {
+      <div className="admin-plan-grid">{CURRENT_PAID_PLAN_IDS.map((id) => {
         const plan = PLAN_CATALOG[id];
         return <article className="admin-plan-card" key={id}>
           <div className="admin-plan-card-heading"><div><p className="admin-eyebrow">CONFIGURED PLAN</p><h3>{plan.name}</h3></div><span className="admin-plan-subscriber-count">{counts ? `${counts.byPlan[id]} current subscription row${counts.byPlan[id] === 1 ? "" : "s"}` : "Subscription count unavailable"}</span></div>
-          <div className="admin-plan-prices">{BILLING_INTERVALS.map((interval) => <div key={interval}><span>{interval}</span><strong>{formatPaiseAsRupees(plan.pricePaise[interval])}</strong></div>)}</div>
+          <div className="admin-plan-prices"><div><span>Weekly</span><strong>{formatPaiseAsRupees(plan.pricePaise.weekly)}</strong></div></div>
           <details><summary>Configured limits and features</summary>
             <dl className="admin-plan-facts">{Object.entries(plan.limits).map(([key, value]) => <div key={key}><dt>{LIMIT_LABELS[key as keyof PlanDefinition["limits"]]}</dt><dd>{key === "storageBytes" ? `${value / (1024 ** 3)} GiB` : value}</dd></div>)}</dl>
             <ul className="admin-plan-features">{(Object.entries(plan.features) as [keyof PlanDefinition["features"], PlanDefinition["features"][keyof PlanDefinition["features"]]][]).map(([key, value]) => <li key={key}><span>{FEATURE_LABELS[key]}</span><strong>{typeof value === "boolean" ? value ? "Configured on" : "Configured off" : human(value)}</strong></li>)}</ul>

@@ -4,6 +4,10 @@
 export const PLAN_IDS = ["free", "creator", "pro", "agency"] as const;
 export type PlanId = (typeof PLAN_IDS)[number];
 
+/** Plans available for new purchases. Other catalog IDs remain for historical records. */
+export const CURRENT_PAID_PLAN_IDS = ["creator", "pro"] as const;
+export type CurrentPaidPlanId = (typeof CURRENT_PAID_PLAN_IDS)[number];
+
 export const BILLING_INTERVALS = ["weekly", "monthly"] as const;
 export type BillingInterval = (typeof BILLING_INTERVALS)[number];
 
@@ -101,7 +105,7 @@ export const PLAN_CATALOG: Record<PlanId, PlanDefinition> = {
     name: "Pro",
     pricePaise: { weekly: rupees(999), monthly: rupees(3999) },
     limits: {
-      connectedAccounts: 3, storageBytes: 200 * GIB, processingMinutesPerMonth: 1500,
+      connectedAccounts: 2, storageBytes: 200 * GIB, processingMinutesPerMonth: 1500,
       exportsPerMonth: 500, batchSize: 100, concurrentJobs: 5, templates: 100,
       activeCampaigns: 20, scheduledItemsPerMonth: 500,
     },
@@ -142,6 +146,9 @@ export class UnsupportedBillingIntervalError extends Error {
 
 export function isPlanId(value: string): value is PlanId {
   return (PLAN_IDS as readonly string[]).includes(value);
+}
+export function isCurrentPaidPlanId(value: string): value is CurrentPaidPlanId {
+  return (CURRENT_PAID_PLAN_IDS as readonly string[]).includes(value);
 }
 export function isBillingInterval(value: string): value is BillingInterval {
   return (BILLING_INTERVALS as readonly string[]).includes(value);

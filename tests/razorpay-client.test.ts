@@ -34,27 +34,27 @@ test("order creation derives amount from catalog and uses fixed sandbox API orig
   assert.deepEqual(requests[0]?.body["notes"], { owner_id: "user_fake", plan_id: "creator", interval: "weekly" });
 });
 
-test("subscription creation only uses server configured plan id and explicitly configured cycle count", async () => {
+test("weekly subscription creation uses server plan, configured cycle count, and verified future start_at", async () => {
   let body: Record<string, unknown> | null = null;
   const client = new RazorpayTestClient(config, async (input, init) => {
-    if (String(input).endsWith("/plan_fake_monthly")) return json({ id: "plan_fake_monthly", period: "monthly", interval: 1, item: { amount: getPricePaise("creator", "monthly"), currency: "INR" } });
+    if (String(input).endsWith("/plan_fake_weekly")) return json({ id: "plan_fake_weekly", period: "weekly", interval: 1, item: { amount: getPricePaise("creator", "weekly"), currency: "INR" } });
     body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-    return json({ id: "sub_fake", plan_id: "plan_fake_monthly", status: "created", short_url: "https://rzp.io/test" });
+    return json({ id: "sub_fake", plan_id: "plan_fake_weekly", status: "created", start_at: body["start_at"], short_url: "https://rzp.io/test" });
   });
-  const result = await client.createSubscription({ ownerId: "user_fake", planId: "creator", interval: "monthly" });
+  const startAt = 1_800_000_000;
+  const result = await client.createSubscription({ ownerId: "user_fake", planId: "creator", interval: "weekly", startAt });
   assert.equal(result.ok, true);
-  assert.equal(body?.["plan_id"], "plan_fake_monthly");
+  assert.equal(body?.["plan_id"], "plan_fake_weekly");
   assert.equal(body?.["total_count"], 12);
+  assert.equal(body?.["start_at"], startAt);
+  assert.equal(result.ok && result.value.start_at, startAt);
   assert.equal(await new RazorpayTestClient({ ...config, subscriptionPlanIds: {}, subscriptionTotalCount: undefined }).createSubscription({ ownerId: "user_fake", planId: "creator", interval: "weekly" }).then((r) => r.ok ? "ok" : r.reason), "invalid_request");
 });
 
-test("subscription creation refuses configured provider plans whose amount or cadence differs from catalog", async () => {
+test("subscription creation refuses monthly requests before contacting the provider", async () => {
   let created = false;
-  const client = new RazorpayTestClient(config, async (input) => {
-    if (String(input).endsWith("/plan_fake_monthly")) return json({ id: "plan_fake_monthly", period: "weekly", interval: 1, item: { amount: 100, currency: "INR" } });
-    created = true; return json({ id: "sub_fake", plan_id: "plan_fake_monthly", status: "created" });
-  });
-  assert.deepEqual(await client.createSubscription({ ownerId: "user_fake", planId: "creator", interval: "monthly" }), { ok: false, reason: "invalid_provider_response" });
+  const client = new RazorpayTestClient(config, async () => { created = true; return json({}); });
+  assert.deepEqual(await client.createSubscription({ ownerId: "user_fake", planId: "creator", interval: "monthly" }), { ok: false, reason: "invalid_request" });
   assert.equal(created, false);
 });
 

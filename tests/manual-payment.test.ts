@@ -7,12 +7,18 @@ import type { Runtime } from "../src/server/runtime.ts";
 import { createManualPayment, verifyManualPayment } from "../src/server/billing/manual-payment.ts";
 import { RazorpayTestClient, type RazorpayTestConfig } from "../src/server/billing/razorpay-client.ts";
 import { handleRazorpayWebhook } from "../src/server/billing/razorpay-webhook-handler.ts";
+import type { ManualPaymentIntentRecord } from "../src/server/repository.ts";
 
 const now = new Date("2026-01-31T12:30:00.000Z");
 const config: RazorpayTestConfig = { keyId: "rzp_test_fake", keySecret: "test-secret-fake", webhookSecret: "test-webhook-secret", subscriptionPlanIds: {}, subscriptionTotalCount: 12 };
 const request = (url: string, body: unknown, headers: Record<string, string> = {}) => new Request(url, { method: "POST", headers: { host: "clipforge.test", origin: "https://clipforge.test", "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 function runtime(repo: MemoryRepository, owner: string | null = "user_a", clock = now): Runtime { return { mode: "database", repo, currentUserId: async () => owner, newId: () => "manual_intent_test_12345", now: () => clock } as Runtime; }
 function apiClient(fetcher: (url: string) => Response | Promise<Response>) { return new RazorpayTestClient(config, async (input) => fetcher(String(input))); }
+function seedLegacyIntent(repo: MemoryRepository, input: Pick<ManualPaymentIntentRecord, "id" | "userId" | "planId" | "interval" | "amountPaise" | "providerPaymentLinkId">, createdAt: Date): ManualPaymentIntentRecord {
+  const row: ManualPaymentIntentRecord = { ...input, idempotencyKey: `legacy_${input.id}_key`, checkoutUrl: "https://rzp.io/i/legacy", currency: "INR", status: "created", accessStartsAt: null, accessEndsAt: null, errorCategory: null, createdAt, updatedAt: createdAt };
+  repo.manualPaymentIntents.set(row.id, row);
+  return row;
+}
 
 test("manual access ends after exactly seven days or one clamped calendar month", () => {
   assert.equal(accessPeriodEnd(new Date("2026-01-31T12:30:00.000Z"), "weekly").toISOString(), "2026-02-07T12:30:00.000Z");
@@ -41,57 +47,30 @@ test("manual checkout requires auth, takes catalog price, is idempotent, and kee
   assert.equal(uncertainRepo.manualPaymentIntents.get("manual_intent_test_12345")?.status, "manual_review");
 });
 
-test("discounted manual checkout uses the persisted server-calculated amount for weekly and monthly links", async () => {
+test("new manual coupon applications are rejected without provider calls or reservation writes", async () => {
   for (const interval of ["weekly", "monthly"] as const) {
     const repo = new MemoryRepository(); repo.setUserRole("admin_a", "admin"); repo.setUserRole("user_a", "user");
-    const now = new Date("2026-11-08T10:00:00.000Z");
-    await repo.createPromotion({ id: `discount_${interval}`, type: "discount_coupon", status: "active", code: `TEN${interval.toUpperCase()}`, discountType: "percentage", discountValue: 10,
-      accessPlanId: null, durationDays: null, eligiblePlanIds: ["creator"], targetUserId: null, startsAt: new Date(now.getTime() - 1), expiresAt: null, usageLimit: 5, createdByAdminId: "admin_a", reason: null, createdAt: now, updatedAt: now });
-    let providerAmount = 0;
     let providerCalls = 0;
-    const client = new RazorpayTestClient(config, async (_input, init) => {
-      providerCalls++;
-      const body = JSON.parse(String(init?.body)) as { amount: number; reference_id: string };
-      providerAmount = body.amount;
-      return Response.json({ id: `plink_${interval}`, short_url: "https://rzp.io/i/discount", amount: body.amount, currency: "INR", status: "created", reference_id: body.reference_id });
-    });
-    const currentRuntime = { ...runtime(repo, "user_a", now), newId: () => `intent_${interval}_123456` } as Runtime;
-    const checkoutRequest = () => request("https://clipforge.test/manual", { planId: "creator", interval, couponCode: ` ten${interval} `, amount: 1, discountPaise: 49_899 }, { "idempotency-key": `discount-${interval}-request-0001` });
-    const response = await createManualPayment(checkoutRequest(), currentRuntime, client, config);
-    const replay = await createManualPayment(checkoutRequest(), currentRuntime, client, config);
-    const expectedListPrice = interval === "weekly" ? 49_900 : 199_900;
-    const expectedDiscount = Math.floor(expectedListPrice * 10 / 100);
-    const intent = repo.manualPaymentIntents.get(`intent_${interval}_123456`);
-    assert.equal(response.status, 201, interval);
-    assert.equal(replay.status, 200, `${interval} replay returns the existing checkout`);
-    const responseBody = await response.json() as { coupon: { redemptionId: string; status: string; listPricePaise: number; discountPaise: number; payablePaise: number; currency: string }; paymentStatus: string };
-    const replayBody = await replay.json() as typeof responseBody;
-    assert.equal(responseBody.coupon.status, "reserved");
-    assert.deepEqual({ list: responseBody.coupon.listPricePaise, discount: responseBody.coupon.discountPaise, payable: responseBody.coupon.payablePaise }, { list: expectedListPrice, discount: expectedDiscount, payable: providerAmount });
-    assert.equal(responseBody.paymentStatus, "pending");
-    assert.deepEqual(replayBody.coupon, responseBody.coupon, "replay returns the same persisted snapshot");
-    assert.equal(replayBody.paymentStatus, "pending");
-    assert.equal(providerCalls, 1, `${interval} replay does not create another provider link`);
-    assert.equal(providerAmount, expectedListPrice - expectedDiscount, "provider receives the durable intent amount, not request amount fields");
-    assert.equal(intent?.amountPaise, providerAmount);
-    const redemption = [...repo.promotionRedemptions.values()][0];
-    assert.equal(redemption?.status, "reserved");
-    assert.equal(redemption?.discountPaise, expectedDiscount);
-    assert.equal(repo.manualPayments.size, 0);
-    assert.equal(repo.manualPlanAccesses.size, 0);
-    assert.equal(repo.razorpaySubscriptions.size, 0);
+    const client = apiClient(() => { providerCalls++; return Response.json({}); });
+    const response = await createManualPayment(request("https://clipforge.test/manual", { planId: "creator", interval, couponCode: "LEGACY10" }, { "idempotency-key": `coupon-${interval}-request-0001` }), runtime(repo), client, config);
+    assert.equal(response.status, 410, interval);
+    assert.deepEqual(await response.json(), { error: "coupons_disabled" });
+    assert.equal(providerCalls, 0);
+    assert.equal(repo.manualPaymentIntents.size, 0);
+    assert.equal(repo.promotionRedemptions.size, 0);
   }
+  let providerCalls = 0;
+  const monthly = await createManualPayment(request("https://clipforge.test/manual", { planId: "creator", interval: "monthly" }, { "idempotency-key": "monthly-request-0000001" }), runtime(new MemoryRepository()), apiClient(() => { providerCalls++; return Response.json({}); }), config);
+  assert.equal(monthly.status, 400, "new monthly purchases are not accepted even without a coupon");
+  assert.equal(providerCalls, 0);
 });
 
-test("ambiguous discounted provider response keeps coupon reservation held for review", async () => {
-  const repo = new MemoryRepository(); repo.setUserRole("admin_a", "admin"); repo.setUserRole("user_a", "user");
-  await repo.createPromotion({ id: "discount_uncertain", type: "discount_coupon", status: "active", code: "UNCERTAIN10", discountType: "percentage", discountValue: 10,
-    accessPlanId: null, durationDays: null, eligiblePlanIds: ["creator"], targetUserId: null, startsAt: new Date(now.getTime() - 1), expiresAt: null, usageLimit: 1, createdByAdminId: "admin_a", reason: null, createdAt: now, updatedAt: now });
+test("coupon-bearing requests remain disabled and cannot reserve codes after earlier provider uncertainty", async () => {
+  const repo = new MemoryRepository();
   const response = await createManualPayment(request("https://clipforge.test/manual", { planId: "creator", interval: "weekly", couponCode: "UNCERTAIN10" }, { "idempotency-key": "uncertain-coupon-request-1" }), runtime(repo), apiClient(() => new Response("provider failure", { status: 500 })), config);
-  assert.equal(response.status, 503);
-  assert.equal([...repo.manualPaymentIntents.values()][0]?.status, "manual_review");
-  assert.equal([...repo.promotionRedemptions.values()][0]?.status, "reserved");
-  assert.equal(repo.promotionLifecycleEvents.size, 2, "promotion creation and reservation events only; no release event is fabricated");
+  assert.equal(response.status, 410);
+  assert.equal(repo.manualPaymentIntents.size, 0);
+  assert.equal(repo.promotionRedemptions.size, 0);
   assert.equal(repo.manualPayments.size, 0);
   assert.equal(repo.manualPlanAccesses.size, 0);
 });
@@ -111,6 +90,9 @@ test("browser verification and paid webhook both use atomic discounted settlemen
   };
 
   const browserRepo = await makeRepo("BROWSER10"); const browserCalls = recordSettlementCalls(browserRepo);
+  const browserReserved = await browserRepo.reserveDiscountedManualPaymentIntent({ id: "browser_intent_123456", userId: "user_a", idempotencyKey: "browser-discount-request-1", planId: "creator", interval: "weekly", couponCode: "BROWSER10", now });
+  assert.equal(browserReserved.status, "created"); if (browserReserved.status !== "created") return;
+  await browserRepo.finishManualPaymentIntent({ id: browserReserved.intent.id, userId: "user_a", status: "created", providerPaymentLinkId: "browser_link", checkoutUrl: "https://rzp.io/i/browser", now });
   const browserClient = new RazorpayTestClient(config, async (input, init) => {
     const url = String(input);
     if (url.endsWith("/payment_links") && init?.method === "POST") {
@@ -121,8 +103,6 @@ test("browser verification and paid webhook both use atomic discounted settlemen
     return Response.json({ id: "browser_payment", amount: 44_910, currency: "INR", status: "captured", created_at: Math.floor(now.getTime() / 1000) });
   });
   const browserRuntime = { ...runtime(browserRepo, "user_a", now), newId: () => "browser_intent_123456" } as Runtime;
-  const browserRequest = request("https://clipforge.test/manual", { planId: "creator", interval: "weekly", couponCode: "BROWSER10" }, { "idempotency-key": "browser-discount-request-1" });
-  assert.equal((await createManualPayment(browserRequest, browserRuntime, browserClient, config)).status, 201);
   assert.equal((await verifyManualPayment(request("https://clipforge.test/verify", { intentId: "browser_intent_123456", paymentId: "browser_payment" }), browserRuntime, browserClient, config)).status, 200);
   assert.equal(browserCalls(), 1);
   assert.equal(browserRepo.manualPaymentIntents.get("browser_intent_123456")?.status, "paid");
@@ -169,9 +149,7 @@ test("unverified browser and webhook outcomes leave discounted reservations held
 test("manual payment verification is owner-bound, checks captured provider records, and activates once", async () => {
   const repo = new MemoryRepository();
   const activeNow = new Date();
-  const reserved = await repo.reserveManualPaymentIntent({ id: "manual_intent", userId: "user_a", idempotencyKey: "idempotency_manual_123", planId: "creator", interval: "monthly", amountPaise: 199900, now: activeNow });
-  assert.equal(reserved.status, "created");
-  await repo.finishManualPaymentIntent({ id: "manual_intent", userId: "user_a", status: "created", providerPaymentLinkId: "plink_1", checkoutUrl: "https://rzp.io/i/1", now: activeNow });
+  seedLegacyIntent(repo, { id: "manual_intent", userId: "user_a", planId: "creator", interval: "monthly", amountPaise: 199900, providerPaymentLinkId: "plink_1" }, activeNow);
   const wrongOwner = await verifyManualPayment(request("https://clipforge.test/verify", { intentId: "manual_intent", paymentId: "pay_1" }), runtime(repo, "user_b"), apiClient(() => { throw new Error("should not call provider"); }), config);
   assert.equal(wrongOwner.status, 404);
   const client = apiClient((url) => url.includes("payment_links/")
@@ -204,8 +182,7 @@ test("invalid or wrong-amount manual provider payment does not grant access; con
 
 test("signed payment_link.paid webhook applies once and replay cannot extend access", async () => {
   const repo = new MemoryRepository();
-  await repo.reserveManualPaymentIntent({ id: "intent_webhook", userId: "user_a", idempotencyKey: "webhook_key_123456789", planId: "agency", interval: "weekly", amountPaise: 149900, now });
-  await repo.finishManualPaymentIntent({ id: "intent_webhook", userId: "user_a", status: "created", providerPaymentLinkId: "plink_webhook", checkoutUrl: "https://rzp.io/i/1", now });
+  seedLegacyIntent(repo, { id: "intent_webhook", userId: "user_a", planId: "agency", interval: "weekly", amountPaise: 149900, providerPaymentLinkId: "plink_webhook" }, now);
   const raw = JSON.stringify({ event: "payment_link.paid", payload: { payment_link: { entity: { id: "plink_webhook", reference_id: "intent_webhook", amount: 149900, amount_paid: 149900, currency: "INR", status: "paid", paid_at: Math.floor(now.getTime() / 1000), payments: [{ payment_id: "pay_webhook", amount: 149900, status: "captured" }] } } } });
   const signature = createHmac("sha256", "webhook-secret").update(raw).digest("hex");
   const manualPaymentClient = apiClient((url) => url.includes("payment_links/") ? Response.json({ id: "plink_webhook", reference_id: "intent_webhook", amount: 149900, amount_paid: 149900, currency: "INR", status: "paid", payments: [{ payment_id: "pay_webhook", amount: 149900, status: "captured" }] }) : Response.json({ id: "pay_webhook", amount: 149900, currency: "INR", status: "captured", created_at: Math.floor(now.getTime() / 1000) }));

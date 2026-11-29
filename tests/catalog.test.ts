@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PLAN_IDS, getPlan, getPricePaise, formatPaiseAsRupees, UnknownPlanError, UnsupportedBillingIntervalError, PLAN_CATALOG } from "../src/lib/billing/catalog.ts";
+import { CURRENT_PAID_PLAN_IDS, PLAN_IDS, getPlan, getPricePaise, formatPaiseAsRupees, UnknownPlanError, UnsupportedBillingIntervalError, PLAN_CATALOG } from "../src/lib/billing/catalog.ts";
 import { checkLimit } from "../src/lib/billing/entitlements.ts";
 
 const GIB = 1024 ** 3;
@@ -17,6 +17,11 @@ test("exact weekly and monthly prices in paise", () => {
 
 test("all prices are integer paise", () => {
   for (const id of PLAN_IDS) for (const p of Object.values(getPlan(id).pricePaise)) assert.ok(Number.isInteger(p));
+});
+
+test("new paid catalog exposes only Creator and Pro at the requested weekly prices", () => {
+  assert.deepEqual(CURRENT_PAID_PLAN_IDS, ["creator", "pro"]);
+  assert.deepEqual(CURRENT_PAID_PLAN_IDS.map((id) => [id, PLAN_CATALOG[id].pricePaise.weekly]), [["creator", 49_900], ["pro", 99_900]]);
 });
 
 test("monthly is the rounded price point near 4x weekly", () => {
@@ -44,7 +49,7 @@ test("plan limits match the brief", () => {
   const c = PLAN_CATALOG;
   assert.deepEqual(c.free.limits, { connectedAccounts: 1, storageBytes: 5 * GIB, processingMinutesPerMonth: 30, exportsPerMonth: 10, batchSize: 5, concurrentJobs: 1, templates: 3, activeCampaigns: 1, scheduledItemsPerMonth: 10 });
   assert.deepEqual(c.creator.limits, { connectedAccounts: 1, storageBytes: 50 * GIB, processingMinutesPerMonth: 300, exportsPerMonth: 100, batchSize: 25, concurrentJobs: 2, templates: 25, activeCampaigns: 5, scheduledItemsPerMonth: 100 });
-  assert.deepEqual(c.pro.limits, { connectedAccounts: 3, storageBytes: 200 * GIB, processingMinutesPerMonth: 1500, exportsPerMonth: 500, batchSize: 100, concurrentJobs: 5, templates: 100, activeCampaigns: 20, scheduledItemsPerMonth: 500 });
+  assert.deepEqual(c.pro.limits, { connectedAccounts: 2, storageBytes: 200 * GIB, processingMinutesPerMonth: 1500, exportsPerMonth: 500, batchSize: 100, concurrentJobs: 5, templates: 100, activeCampaigns: 20, scheduledItemsPerMonth: 500 });
   assert.deepEqual(c.agency.limits, { connectedAccounts: 10, storageBytes: 1024 * GIB, processingMinutesPerMonth: 6000, exportsPerMonth: 2000, batchSize: 200, concurrentJobs: 10, templates: 500, activeCampaigns: 100, scheduledItemsPerMonth: 2000 });
 });
 

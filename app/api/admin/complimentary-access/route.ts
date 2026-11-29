@@ -40,11 +40,11 @@ export const POST = adminApiRoute(async (request, adminId) => {
   const parsed = await readSmallJson(request);
   if (!parsed.ok) throw new AppError(parsed.status, parsed.error, "Access details are invalid.");
   const body = parseObject(parsed.value, ["userId", "planId", "note"]);
-  if (typeof body.userId !== "string" || !ID.test(body.userId) || !["creator", "pro", "agency"].includes(String(body.planId))) throw new AppError(400, "invalid_access_request", "User and plan are required.");
+  if (typeof body.userId !== "string" || !ID.test(body.userId) || !["creator", "pro"].includes(String(body.planId))) throw new AppError(400, "invalid_access_request", "User and plan are required.");
   const idempotencyKey = request.headers.get("idempotency-key") ?? "";
   if (!/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) throw new AppError(400, "idempotency_key_required", "A valid idempotency key is required.");
   const id = `ca_${createHash("sha256").update(`${adminId}:${idempotencyKey}`).digest("hex").slice(0, 48)}`;
-  const result = await getRuntime().repo.grantComplimentaryAccess({ id, userId: body.userId, planId: body.planId as "creator" | "pro" | "agency", adminId, note: parseNote(body.note), now: getRuntime().now() });
+  const result = await getRuntime().repo.grantComplimentaryAccess({ id, userId: body.userId, planId: body.planId as "creator" | "pro", adminId, note: parseNote(body.note), now: getRuntime().now() });
   if (result.status === "forbidden") throw new AppError(403, "verified_admin_required", "Verified admin access is required.");
   if (result.status === "missing_user") throw new AppError(404, "user_not_found", "The selected user was not found.");
   if (result.status === "already_granted") throw new AppError(409, "access_already_granted", "This user already has an active complimentary grant.");

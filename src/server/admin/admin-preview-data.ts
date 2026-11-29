@@ -48,7 +48,7 @@ export const ADMIN_PREVIEW_PAGES: Record<string, PreviewPageData> = {
   "/billing": {
     section: "billing", title: "Billing & payments", description: "Synthetic payment and subscription records; amounts are examples, not financial reporting.",
     tables: [
-      { title: "Payments", columns: ["Payment", "User", "Plan", "Status", "Gross amount"], rows: [["preview-payment-001", "Asha Sample", "Creator weekly", "Captured · sample", "₹499 · synthetic"], ["preview-payment-002", "Kabir Example", "Pro monthly", "Failed · sample", "₹3,999 · synthetic"]] },
+      { title: "Payments", columns: ["Payment", "User", "Plan", "Status", "Gross amount"], rows: [["preview-payment-001", "Asha Sample", "Creator weekly", "Captured · sample", "₹499 · synthetic"], ["preview-payment-002", "Kabir Example", "Pro weekly", "Failed · sample", "₹999 · synthetic"]] },
       { title: "Subscriptions", columns: ["User", "Plan", "Stored state", "Period end"], rows: [["Asha Sample", "Creator weekly", "Active · sample", "Nov 14, 2026 · sample"]] },
     ],
   },
@@ -58,7 +58,7 @@ export const ADMIN_PREVIEW_PAGES: Record<string, PreviewPageData> = {
   },
   "/plans": {
     section: "plans", title: "Plans & entitlements", description: "Synthetic catalog and sample entitlement records for layout preview.",
-    tables: [{ title: "Configured plan examples", columns: ["Plan", "Weekly", "Monthly", "Sample access rows"], rows: [["Free", "₹0", "₹0", "2 · synthetic"], ["Creator", "₹499 · sample", "₹1,999 · sample", "1 · synthetic"], ["Pro", "₹999 · sample", "₹3,999 · sample", "0 · synthetic"], ["Agency", "₹1,499 · sample", "₹5,999 · sample", "0 · synthetic"]] }],
+    tables: [{ title: "Current configured plan examples", columns: ["Plan", "Weekly", "Sample access rows"], rows: [["Creator", "₹499 · sample", "1 · synthetic"], ["Pro", "₹999 · sample", "0 · synthetic"]] }],
   },
   "/analytics": {
     section: "analytics", title: "Analytics", description: "Synthetic trend preview. No historical metrics are represented as real data.",

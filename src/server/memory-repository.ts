@@ -1,7 +1,7 @@
 // In-memory Repository for tests (and local experiments). It follows the same rules as the real
 // database must: every method that reads yields once (so concurrent requests really interleave),
 // and the version-checked save is atomic.
-import { getPlan, type PlanId } from "../lib/billing/catalog.ts";
+import { getPlan, isCurrentPaidPlanId, type PlanId } from "../lib/billing/catalog.ts";
 import { randomUUID } from "node:crypto";
 import type { CaptionRevision } from "../lib/domain/caption-cover-updates.ts";
 import { compareMedia, mediaMatchesSearch, type MediaSort } from "../lib/domain/media-list.ts";
@@ -618,7 +618,7 @@ export class MemoryRepository implements Repository {
   async reserveManualPaymentIntent(input: { id: string; userId: string; idempotencyKey: string; planId: PlanId; interval: "weekly" | "monthly"; amountPaise: number; now: Date }): Promise<{ status: "created" | "existing" | "conflict"; intent?: ManualPaymentIntentRecord }> {
     await tick(); const old = [...this.manualPaymentIntents.values()].find((i) => i.userId === input.userId && i.idempotencyKey === input.idempotencyKey);
     if (old) return old.planId === input.planId && old.interval === input.interval && old.amountPaise === input.amountPaise ? { status: "existing", intent: clone(old) } : { status: "conflict" };
-    if (input.planId === "free" || getPlan(input.planId).pricePaise[input.interval] !== input.amountPaise) return { status: "conflict" };
+    if (!isCurrentPaidPlanId(input.planId) || input.interval !== "weekly" || getPlan(input.planId).pricePaise.weekly !== input.amountPaise) return { status: "conflict" };
     const activeManual = [...this.manualPlanAccesses.values()].some((a) => a.userId === input.userId && a.expiresAt > input.now);
     const activeSub = [...this.razorpaySubscriptions.values()].some((s) => s.userId === input.userId && (["active", "pending", "authenticated", "created", "halted"].includes(s.status) || (s.cancelAtPeriodEnd === true && s.status === "cancelled")) && (!s.currentPeriodEnd || s.currentPeriodEnd > input.now));
     if (activeManual || activeSub || [...this.manualPaymentIntents.values()].some((i) => i.userId === input.userId && ["creating", "created", "manual_review"].includes(i.status))) return { status: "conflict" };
@@ -794,25 +794,29 @@ export class MemoryRepository implements Repository {
       return runWithPaymentLock(null);
     });
   }
-  async reserveRazorpaySubscriptionIntent(input: ReserveRazorpaySubscriptionIntentInput): Promise<{ status: "created" | "existing" | "conflict"; intent?: RazorpaySubscriptionIntentRecord }> {
-    if (!(input.autoRenewConsentAt instanceof Date) || !input.autoRenewConsentVersion || input.planId === "free" || getPlan(input.planId).pricePaise[input.interval] !== input.amountPaise) return { status: "conflict" };
+  async reserveRazorpaySubscriptionIntent(input: ReserveRazorpaySubscriptionIntentInput): Promise<{ status: "created" | "existing" | "conflict"; intent?: RazorpaySubscriptionIntentRecord; trialEligible?: boolean }> {
+    if (!(input.autoRenewConsentAt instanceof Date) || !input.autoRenewConsentVersion || input.planId === "free" || input.interval !== "weekly" || !["creator", "pro"].includes(input.planId) || getPlan(input.planId).pricePaise[input.interval] !== input.amountPaise) return { status: "conflict" };
     return this.withPromotionLock(`user:${input.userId}`, async () => {
       await tick();
       const old = [...this.razorpaySubscriptionIntents.values()].find((i) => i.userId === input.userId && i.idempotencyKey === input.idempotencyKey);
       if (old) return old.planId === input.planId && old.interval === input.interval && old.amountPaise === input.amountPaise ? { status: "existing", intent: clone(old) } : { status: "conflict" };
       if ([...this.razorpaySubscriptionIntents.values()].some((i) => i.userId === input.userId && ["creating", "created", "active", "manual_review"].includes(i.status)) || [...this.razorpaySubscriptions.values()].some((s) => s.userId === input.userId && ["active", "pending", "authenticated", "created", "halted"].includes(s.status))) return { status: "conflict" };
+      // The per-user lock makes this first-subscription check atomic with reservation. Any
+      // prior attempt or legacy subscription consumes the one-time account trial eligibility.
+      const trialEligible = ![...this.razorpaySubscriptionIntents.values()].some((i) => i.userId === input.userId)
+        && ![...this.razorpaySubscriptions.values()].some((s) => s.userId === input.userId);
       const intent: RazorpaySubscriptionIntentRecord = { id: input.id, userId: input.userId, idempotencyKey: input.idempotencyKey, autoRenewConsentAt: input.autoRenewConsentAt, autoRenewConsentVersion: input.autoRenewConsentVersion, providerSubscriptionId: null, providerPlanId: input.providerPlanId, checkoutUrl: null, planId: input.planId, interval: input.interval, amountPaise: input.amountPaise, currency: "INR", status: "creating", errorCategory: null, createdAt: input.now, updatedAt: input.now };
-      this.razorpaySubscriptionIntents.set(intent.id, intent); return { status: "created", intent: clone(intent) };
+      this.razorpaySubscriptionIntents.set(intent.id, intent); return { status: "created", intent: clone(intent), trialEligible };
     });
   }
-  async finishRazorpaySubscriptionIntent(input: { id: string; userId: string; status: RazorpayIntentStatus; providerSubscriptionId?: string; checkoutUrl?: string; errorCategory?: string; now: Date }): Promise<boolean> {
+  async finishRazorpaySubscriptionIntent(input: { id: string; userId: string; status: RazorpayIntentStatus; providerSubscriptionId?: string; checkoutUrl?: string; trialEndsAt?: number | null; errorCategory?: string; now: Date }): Promise<boolean> {
     return this.withPromotionLock(`user:${input.userId}`, async () => {
       await tick(); const old = this.razorpaySubscriptionIntents.get(input.id);
       if (!old || old.userId !== input.userId || old.status !== "creating") return false;
       if (input.providerSubscriptionId && [...this.razorpaySubscriptionIntents.values()].some((i) => i.id !== old.id && i.providerSubscriptionId === input.providerSubscriptionId)) return false;
       const next = { ...old, status: input.status, providerSubscriptionId: input.providerSubscriptionId ?? null, checkoutUrl: input.checkoutUrl ?? null, errorCategory: input.errorCategory ?? null, updatedAt: input.now };
       if (input.providerSubscriptionId && input.status === "created") {
-        this.razorpaySubscriptions.set(input.providerSubscriptionId, { userId: old.userId, planId: old.planId, interval: old.interval, status: "created", lastEventAt: 0, currentPeriodEnd: null, cancelAtPeriodEnd: false });
+        this.razorpaySubscriptions.set(input.providerSubscriptionId, { userId: old.userId, planId: old.planId, interval: old.interval, status: "created", lastEventAt: 0, trialEndsAt: input.trialEndsAt ?? null, currentPeriodEnd: null, cancelAtPeriodEnd: false });
       }
       this.razorpaySubscriptionIntents.set(old.id, next); return true;
     });
@@ -875,7 +879,7 @@ export class MemoryRepository implements Repository {
       if (newStatus === "active" && (!intent || intent.status === "manual_review" || intent.amountPaise === null || !input.payment || input.payment.status !== "captured" || input.payment.currency !== "INR" || input.payment.amount !== intent.amountPaise)) return "invalid_transition";
       const validPlanPayment = Boolean(intent && intent.amountPaise !== null && input.payment && input.payment.currency === "INR" && input.payment.amount === intent.amountPaise && (input.payment.status === "captured" || input.payment.status === "failed"));
       if (validPlanPayment && input.payment && this.razorpayPayments.has(input.payment.id)) { this.razorpayWebhookEvents.set(input.providerEventId, { eventType: input.eventType, status: "ignored" }); return "duplicate"; }
-      const outcome = applySubscriptionEvent({ planId: row.planId, interval: row.interval, status: row.status, lastEventAt: row.lastEventAt, processedEventIds: [] }, { eventId: input.providerEventId, createdAt: eventCreatedAt, newStatus });
+      const outcome = applySubscriptionEvent({ planId: row.planId, interval: row.interval, status: row.status, lastEventAt: row.lastEventAt, processedEventIds: [], trialEndsAt: row.trialEndsAt ?? null }, { eventId: input.providerEventId, createdAt: eventCreatedAt, newStatus });
       if (!outcome.applied) {
         if (outcome.reason === "stale") this.razorpayWebhookEvents.set(input.providerEventId, { eventType: input.eventType, status: "ignored" });
         return outcome.reason;

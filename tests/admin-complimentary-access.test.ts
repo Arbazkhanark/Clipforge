@@ -46,3 +46,18 @@ test("complimentary admin API rejects unverified admins and cross-origin state c
     assert.equal((await second.repo.listComplimentaryAccessForUser("target")).grants.length, 0);
   } finally { second.reset(); }
 });
+
+test("new complimentary grants offer only Creator and Pro while historical Agency grants remain readable", async () => {
+  const fixture = install();
+  try {
+    const rejected = await POST(request("POST", { userId: "target", planId: "agency", note: "historical plan is not available for new grants" }, { "idempotency-key": "agency-grant-test-key" }));
+    assert.equal(rejected.status, 400);
+    assert.equal((await fixture.repo.listComplimentaryAccessForUser("target")).grants.length, 0);
+    const created = await fixture.repo.grantComplimentaryAccess({ id: "legacy-agency-grant", userId: "target", planId: "agency", adminId: "admin", note: "historical grant fixture", now: new Date("2025-01-01T00:00:00.000Z") });
+    assert.equal(created.status, "created");
+    const history = await GET(new Request("http://localhost/api/admin/complimentary-access?userId=target"));
+    assert.equal(history.status, 200);
+    assert.equal((await history.json()).grants[0]?.planId, "agency");
+    assert.equal((await fixture.repo.transitionComplimentaryAccess({ grantId: "legacy-agency-grant", userId: "target", adminId: "admin", action: "HOLD", note: "legacy grant remains manageable", now: new Date("2026-11-21T10:00:00.000Z") })), "updated");
+  } finally { fixture.reset(); }
+});

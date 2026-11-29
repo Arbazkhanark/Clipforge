@@ -1,4 +1,4 @@
-import { isBillingInterval, isPlanId, getPlan } from "../../lib/billing/catalog.ts";
+import { isCurrentPaidPlanId, getPlan } from "../../lib/billing/catalog.ts";
 import { checkSameOrigin } from "../http.ts";
 import type { Runtime } from "../runtime.ts";
 import { readRazorpayTestConfig, RazorpayTestClient } from "./razorpay-client.ts";
@@ -15,43 +15,29 @@ export async function createManualPayment(request: Request, runtime: Runtime, cl
   const key = request.headers.get("idempotency-key")?.trim() ?? ""; if (!KEY.test(key)) return json({ error: "invalid_idempotency_key" }, 400);
   const parsed = await readSmallJson(request); if (!parsed.ok) return json({ error: parsed.error }, parsed.status);
   const body = parsed.value && typeof parsed.value === "object" ? parsed.value as Record<string, unknown> : {};
-  if (typeof body.planId !== "string" || !isPlanId(body.planId) || body.planId === "free" || typeof body.interval !== "string" || !isBillingInterval(body.interval)) return json({ error: "invalid_plan" }, 400);
-  const amountPaise = getPlan(body.planId).pricePaise[body.interval]; if (!config || !config.webhookSecret) return json({ error: "checkout_not_configured" }, 503);
   const hasCoupon = Object.prototype.hasOwnProperty.call(body, "couponCode");
-  if (hasCoupon && (typeof body.couponCode !== "string" || body.couponCode.trim().length === 0)) return json({ error: "invalid_coupon" }, 400);
+  if (hasCoupon) return json({ error: "coupons_disabled" }, 410);
+  if (typeof body.planId !== "string" || !isCurrentPaidPlanId(body.planId) || body.interval !== "weekly") return json({ error: "invalid_plan" }, 400);
+  const amountPaise = getPlan(body.planId).pricePaise.weekly; if (!config || !config.webhookSecret) return json({ error: "checkout_not_configured" }, 503);
   let intent: import("../repository.ts").ManualPaymentIntentRecord;
   let reservationStatus: "created" | "existing";
-  let discountedReservation: import("../repository.ts").PromotionRedemptionRecord | null = null;
-  if (hasCoupon) {
-    const reserved = await runtime.repo.reserveDiscountedManualPaymentIntent({ id: runtime.newId(), userId, idempotencyKey: key, planId: body.planId, interval: body.interval, couponCode: body.couponCode as string, now: runtime.now() });
-    if (reserved.status !== "created" && reserved.status !== "existing") return json({ error: reserved.status === "unavailable" ? "coupon_unavailable" : "billing_conflict_or_review_required" }, 409);
-    intent = reserved.intent; reservationStatus = reserved.status;
-    discountedReservation = reserved.redemption;
-  } else {
-    const reserved = await runtime.repo.reserveManualPaymentIntent({ id: runtime.newId(), userId, idempotencyKey: key, planId: body.planId, interval: body.interval, amountPaise, now: runtime.now() });
-    if (!reserved.intent || reserved.status === "conflict") return json({ error: "billing_conflict_or_review_required" }, 409);
-    intent = reserved.intent; reservationStatus = reserved.status;
-  }
-  const couponSummary = discountedReservation ? {
-    redemptionId: discountedReservation.id, status: discountedReservation.status,
-    listPricePaise: discountedReservation.listPricePaise, discountPaise: discountedReservation.discountPaise,
-    payablePaise: discountedReservation.payablePaise, currency: discountedReservation.currency,
-  } : null;
+  const reserved = await runtime.repo.reserveManualPaymentIntent({ id: runtime.newId(), userId, idempotencyKey: key, planId: body.planId, interval: "weekly", amountPaise, now: runtime.now() });
+  if (!reserved.intent || reserved.status === "conflict") return json({ error: "billing_conflict_or_review_required" }, 409);
+  intent = reserved.intent; reservationStatus = reserved.status;
   if (reservationStatus === "existing") {
-    if (intent.status === "created" && intent.checkoutUrl) return json({ intentId: intent.id, checkoutUrl: intent.checkoutUrl, status: "created", ...(couponSummary ? { coupon: couponSummary, paymentStatus: "pending" } : {}) });
-    if (couponSummary) return json({ error: intent.status === "manual_review" ? "checkout_requires_review" : "checkout_in_progress", intentId: intent.id, paymentStatus: intent.status === "manual_review" ? "manual_review" : "pending", coupon: couponSummary }, 409);
+    if (intent.status === "created" && intent.checkoutUrl) return json({ intentId: intent.id, checkoutUrl: intent.checkoutUrl, status: "created" });
     return json({ error: intent.status === "manual_review" ? "checkout_requires_review" : "checkout_in_progress" }, 409);
   }
-  // The discounted amount comes only from the durable server-calculated intent snapshot.
+  // The amount comes from the durable server-calculated intent snapshot.
   const providerAmountPaise = intent.amountPaise;
   const result = await (clientOverride ?? new RazorpayTestClient(config)).createManualPaymentLink({ ownerId: userId, intentId: intent.id, planId: intent.planId, interval: intent.interval, amountPaise: providerAmountPaise });
   const checkoutUrl = result.ok ? safeUrl(result.value.short_url) : null;
   if (!result.ok || !checkoutUrl) {
     await runtime.repo.finishManualPaymentIntent({ id: intent.id, userId, status: "manual_review", errorCategory: "provider_outcome_uncertain", now: runtime.now() });
-    return json({ error: "checkout_requires_review", ...(couponSummary ? { intentId: intent.id, paymentStatus: "manual_review", coupon: couponSummary } : {}) }, 503);
+    return json({ error: "checkout_requires_review" }, 503);
   }
   const saved = await runtime.repo.finishManualPaymentIntent({ id: intent.id, userId, status: "created", providerPaymentLinkId: result.value.id, checkoutUrl, now: runtime.now() });
-  return saved ? json({ intentId: intent.id, checkoutUrl, status: "created", autoRenew: false, ...(couponSummary ? { coupon: couponSummary, paymentStatus: "pending" } : {}) }, 201) : json({ error: "checkout_requires_review", ...(couponSummary ? { intentId: intent.id, paymentStatus: "manual_review", coupon: couponSummary } : {}) }, 503);
+  return saved ? json({ intentId: intent.id, checkoutUrl, status: "created", autoRenew: false }, 201) : json({ error: "checkout_requires_review" }, 503);
 }
 
 export async function verifyManualPayment(request: Request, runtime: Runtime, clientOverride?: RazorpayTestClient, config = readRazorpayTestConfig()): Promise<Response> {

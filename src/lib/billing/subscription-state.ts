@@ -1,6 +1,6 @@
 // Subscription state machine mirroring Razorpay subscription statuses.
 // Pure functions: no database. The webhook handler loads state, calls applySubscriptionEvent, saves result.
-import { BILLING_INTERVALS, getPlan, type BillingInterval, type PlanId } from "./catalog.ts";
+import { getPlan, isCurrentPaidPlanId, type BillingInterval, type PlanId } from "./catalog.ts";
 
 export type SubscriptionStatus =
   | "created" | "authenticated" | "active" | "pending" | "halted"
@@ -34,9 +34,9 @@ export function trialStartAtUnix(nowUnix: number): number {
 
 /** Must be shown to the user BEFORE they authorise the subscription. */
 export const TRIAL_DISCLOSURE =
-  `Free for ${TRIAL_DAYS} days. To start, you authorise your payment method with a small authentication payment ` +
-  `(Razorpay documents this as ₹5, refunded automatically). After the trial the plan price is charged every billing period ` +
-  `until you cancel. You can cancel before the trial ends to avoid being charged.`;
+  `Trial eligibility is checked against your account history. If eligible, the first ${TRIAL_DAYS} days are free; otherwise weekly billing starts when the subscription is activated. ` +
+  `To start, you authorise your payment method with a small authentication payment (Razorpay documents this as ₹5, refunded automatically). ` +
+  `After an eligible trial, the plan price is charged every 7 days until you cancel. You can cancel before the trial ends to avoid that charge.`;
 
 export interface SubscriptionState {
   planId: PlanId;
@@ -84,12 +84,11 @@ export function effectivePlanId(state: SubscriptionState, nowUnix?: number): Pla
   return hasPaidEntitlements(state, nowUnix) ? state.planId : "free";
 }
 
-/** Changing plans NEVER changes the billing interval silently. */
+/** New plan changes are weekly-only; historical monthly subscriptions stay unchanged. */
 export function planChangeRequest(state: SubscriptionState, newPlanId: string, requestedInterval?: string): { planId: PlanId; interval: BillingInterval } {
   const plan = getPlan(newPlanId);
-  if (requestedInterval !== undefined && requestedInterval !== state.interval) {
-    if (!(BILLING_INTERVALS as readonly string[]).includes(requestedInterval)) throw new Error(`Unsupported billing interval: "${requestedInterval}"`);
-    throw new Error("Changing billing interval needs explicit user consent in a separate step.");
-  }
-  return { planId: plan.id, interval: state.interval };
+  if (!isCurrentPaidPlanId(plan.id)) throw new Error("This plan is no longer available for new plan changes.");
+  if (state.interval !== "weekly") throw new Error("Historical monthly subscriptions remain unchanged and cannot be changed through the weekly plan flow.");
+  if (requestedInterval !== undefined && requestedInterval !== "weekly") throw new Error(`Unsupported billing interval: "${requestedInterval}"`);
+  return { planId: plan.id, interval: "weekly" };
 }

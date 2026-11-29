@@ -1,4 +1,4 @@
-import { PLAN_CATALOG, PLAN_IDS, formatPaiseAsRupees } from "../../lib/billing/catalog.ts";
+import { CURRENT_PAID_PLAN_IDS, PLAN_CATALOG, formatPaiseAsRupees } from "../../lib/billing/catalog.ts";
 import { readGoogleOAuthConfig } from "../auth/google-oauth.ts";
 import { readInstagramOAuthConfig } from "../instagram/instagram-oauth.ts";
 import { readRazorpayTestConfig } from "../billing/razorpay-client.ts";
@@ -19,7 +19,7 @@ export interface AdminPlatformSettings {
   environment: string;
   runtimeMode: string;
   groups: PlatformSettingGroup[];
-  plans: Array<{ id: string; name: string; weekly: string; monthly: string; connectedAccounts: number; storageGiB: number; activeCampaigns: number }>;
+  plans: Array<{ id: string; name: string; weekly: string; connectedAccounts: number; storageGiB: number; activeCampaigns: number }>;
 }
 
 const present = (env: Environment, keys: string[]): number => keys.filter((key) => (env[key] ?? "").trim().length > 0).length;
@@ -42,9 +42,7 @@ export function buildAdminPlatformSettings(env: Environment = process.env): Admi
   const instagramState = present(env, instagramKeys) === 0 ? "missing" : readInstagramOAuthConfig(env) ? "configured" : "incomplete";
   const razorpay = readRazorpayTestConfig(env);
   const razorpayState = present(env, razorpayKeys) === 0 ? "missing" : razorpay ? "configured" : "incomplete";
-  const subscriptionPlanKeys = PLAN_IDS.filter((id) => id !== "free").flatMap((id) => [
-    `RAZORPAY_PLAN_${id.toUpperCase()}_WEEKLY`, `RAZORPAY_PLAN_${id.toUpperCase()}_MONTHLY`,
-  ]);
+  const subscriptionPlanKeys = CURRENT_PAID_PLAN_IDS.map((id) => `RAZORPAY_PLAN_${id.toUpperCase()}_WEEKLY`);
   const planIdCount = present(env, subscriptionPlanKeys);
   const emailProvider = (env["EMAIL_PROVIDER"] ?? env["CLIPFORGE_EMAIL_PROVIDER"] ?? "").trim().toLowerCase();
   const sesKeys = ["AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "EMAIL_FROM"];
@@ -102,9 +100,9 @@ export function buildAdminPlatformSettings(env: Environment = process.env): Admi
         item("Automatic background scheduling", "not_implemented", "Worker entry points are explicit commands; no application scheduler starts them automatically."),
       ] },
     ],
-    plans: PLAN_IDS.map((id) => {
+    plans: CURRENT_PAID_PLAN_IDS.map((id) => {
       const plan = PLAN_CATALOG[id];
-      return { id, name: plan.name, weekly: formatPaiseAsRupees(plan.pricePaise.weekly), monthly: formatPaiseAsRupees(plan.pricePaise.monthly), connectedAccounts: plan.limits.connectedAccounts, storageGiB: plan.limits.storageBytes / (1024 ** 3), activeCampaigns: plan.limits.activeCampaigns };
+      return { id, name: plan.name, weekly: formatPaiseAsRupees(plan.pricePaise.weekly), connectedAccounts: plan.limits.connectedAccounts, storageGiB: plan.limits.storageBytes / (1024 ** 3), activeCampaigns: plan.limits.activeCampaigns };
     }),
   };
 }

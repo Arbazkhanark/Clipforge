@@ -12,8 +12,10 @@ import { FakePrismaClient } from "./helpers/fake-prisma.ts";
 import type { Repository } from "../src/server/repository.ts";
 
 const config: RazorpayTestConfig = { keyId: "rzp_test_fake", keySecret: "fake-secret-123", webhookSecret: "fake-webhook-secret", subscriptionPlanIds: { creator: { weekly: "plan_creator_week", monthly: "plan_creator_month" } }, subscriptionTotalCount: 120 };
+const TEST_NOW = new Date("2026-11-07T00:00:00Z");
+const TEST_TRIAL_END = Math.floor(TEST_NOW.getTime() / 1000) + 7 * 24 * 60 * 60;
 function rt(userId: string | null, repo: Repository = new MemoryRepository()): Runtime {
-  return { mode: "database", repo, currentUserId: async () => userId, newId: () => "intent_1234567890123456", now: () => new Date("2026-11-07T00:00:00Z") } as Runtime;
+  return { mode: "database", repo, currentUserId: async () => userId, newId: () => "intent_1234567890123456", now: () => TEST_NOW } as Runtime;
 }
 function request(planId = "creator", interval = "weekly", key = "request_key_1234567890"): Request {
   return new Request("https://clipforge.test/api/payments/razorpay/subscriptions", { method: "POST", headers: { host: "clipforge.test", origin: "https://clipforge.test", "content-type": "application/json", "idempotency-key": key }, body: JSON.stringify({ planId, interval, amount: 1, autoRenewConsent: true }) });
@@ -36,7 +38,7 @@ test("recurring checkout requires explicit auto-renew consent", async () => {
 
 test("subscription checkout derives catalog plan and amount, ignores supplied client amount, and reuses idempotency result", async () => {
   let calls = 0;
-  const client = subscriptionClient(async () => { calls++; return Response.json({ id: "sub_fake_1", plan_id: "plan_creator_week", status: "created", short_url: "https://rzp.io/i/test" }); });
+  const client = subscriptionClient(async () => { calls++; return Response.json({ id: "sub_fake_1", plan_id: "plan_creator_week", status: "created", start_at: TEST_TRIAL_END, short_url: "https://rzp.io/i/test" }); });
   // The configured server plan is asserted by the client request path, while the client amount is ignored.
   const repo = new MemoryRepository(); const runtime = rt("user_fake", repo);
   const first = await createSubscriptionCheckout(request(), runtime, client, config);
@@ -51,6 +53,51 @@ test("subscription checkout derives catalog plan and amount, ignores supplied cl
   assert.equal(intent?.status, "created");
   assert.ok(intent?.autoRenewConsentAt instanceof Date);
   assert.equal(intent?.autoRenewConsentVersion, "auto-renew-v1");
+  assert.equal((await repo.getRazorpaySubscriptionForOwner("user_fake"))?.trialEndsAt, TEST_TRIAL_END);
+});
+
+test("eligible new subscriber gets a verified seven-day provider start_at and trial entitlement only after authentication", async () => {
+  const repo = new MemoryRepository();
+  let sentBody: Record<string, unknown> | null = null;
+  const client = new RazorpayTestClient(config, async (input, init) => {
+    if (String(input).includes("/plans/")) return Response.json({ id: "plan_creator_week", period: "weekly", interval: 1, item: { amount: 49900, currency: "INR" } });
+    sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return Response.json({ id: "sub_trial", plan_id: "plan_creator_week", status: "created", start_at: sentBody["start_at"], short_url: "https://rzp.io/i/trial" });
+  });
+  const response = await createSubscriptionCheckout(request(), rt("trial_user", repo), client, config);
+  assert.equal(response.status, 201);
+  assert.equal(sentBody?.["start_at"], TEST_TRIAL_END);
+  assert.equal((await repo.getPlanIdForUser("trial_user", TEST_NOW)), "free", "a checkout or created subscription alone grants no access");
+  assert.equal(await repo.processRazorpaySubscriptionEvent({ providerEventId: "evt_trial_auth", eventType: "subscription.authenticated", subscriptionId: "sub_trial", newStatus: "authenticated", createdAt: Math.floor(TEST_NOW.getTime() / 1000) + 1 }), "applied");
+  assert.equal(await repo.getPlanIdForUser("trial_user", new Date((TEST_TRIAL_END - 1) * 1000)), "creator");
+  assert.equal(await repo.getPlanIdForUser("trial_user", new Date(TEST_TRIAL_END * 1000)), "free", "trial expires exactly at start_at");
+});
+
+test("prior account subscription history consumes trial eligibility and starts weekly billing without start_at", async () => {
+  const repo = new MemoryRepository();
+  const old = await repo.reserveRazorpaySubscriptionIntent({ id: "old_attempt", userId: "returning_user", idempotencyKey: "old_attempt_key_123456", autoRenewConsentAt: TEST_NOW, autoRenewConsentVersion: "auto-renew-v1", providerPlanId: "plan_creator_week", planId: "creator", interval: "weekly", amountPaise: 49900, now: TEST_NOW });
+  assert.equal(old.status, "created");
+  assert.equal(await repo.finishRazorpaySubscriptionIntent({ id: "old_attempt", userId: "returning_user", status: "expired", now: TEST_NOW }), true);
+  let sentBody: Record<string, unknown> | null = null;
+  const client = new RazorpayTestClient(config, async (input, init) => {
+    if (String(input).includes("/plans/")) return Response.json({ id: "plan_creator_week", period: "weekly", interval: 1, item: { amount: 49900, currency: "INR" } });
+    sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return Response.json({ id: "sub_returning", plan_id: "plan_creator_week", status: "created", short_url: "https://rzp.io/i/returning" });
+  });
+  assert.equal((await createSubscriptionCheckout(request("creator", "weekly", "returning_request_123456"), rt("returning_user", repo), client, config)).status, 201);
+  assert.equal(Object.hasOwn(sentBody ?? {}, "start_at"), false);
+  assert.equal((await repo.getRazorpaySubscriptionForOwner("returning_user"))?.trialEndsAt, null);
+});
+
+test("provider start_at mismatch is sent to manual review without creating a trial subscription", async () => {
+  const repo = new MemoryRepository();
+  const client = new RazorpayTestClient(config, async (input) => String(input).includes("/plans/")
+    ? Response.json({ id: "plan_creator_week", period: "weekly", interval: 1, item: { amount: 49900, currency: "INR" } })
+    : Response.json({ id: "sub_mismatch", plan_id: "plan_creator_week", status: "created", start_at: TEST_TRIAL_END + 60, short_url: "https://rzp.io/i/mismatch" }));
+  assert.equal((await createSubscriptionCheckout(request(), rt("mismatch_user", repo), client, config)).status, 503);
+  assert.equal((await repo.getRazorpaySubscriptionIntent("mismatch_user", "request_key_1234567890"))?.status, "manual_review");
+  assert.equal(await repo.getRazorpaySubscriptionForOwner("mismatch_user"), null);
+  assert.equal(await repo.getPlanIdForUser("mismatch_user", TEST_NOW), "free");
 });
 
 test("provider ambiguity is persisted for manual review and is never automatically retried", async () => {
@@ -68,7 +115,8 @@ test("idempotency key cannot be reused for another plan or interval", async () =
   const client = subscriptionClient(() => Response.json({ id: "sub_fake_1", plan_id: "plan_creator_week", status: "created", short_url: "https://rzp.io/i/test" }));
   await createSubscriptionCheckout(request(), runtime, client, config);
   const mismatch = await createSubscriptionCheckout(request("creator", "monthly"), runtime, client, config);
-  assert.equal(mismatch.status, 409);
+  assert.equal(mismatch.status, 400);
+  assert.equal((await createSubscriptionCheckout(request("agency", "weekly", "agency_weekly_request_123"), rt("agency_user"), client, config)).status, 400);
 });
 
 test("legacy recurring intent with unknown historical amount stays manual review and is never provider-verified", async () => {

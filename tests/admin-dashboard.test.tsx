@@ -220,7 +220,8 @@ test("Admin Plans page separates configured features from stored user entitlemen
   assert.match(html, /Application-configured plan definitions/);
   assert.match(html, /Creator/);
   assert.match(html, /₹499/);
-  assert.match(html, /₹1,999/);
+  const configuredPlans = html.slice(0, html.indexOf("Stored subscription records by plan"));
+  assert.doesNotMatch(configuredPlans, /₹1,999|Agency|Monthly/);
   assert.match(html, /Configured on/);
   assert.match(html, /User entitlement summary/);
   assert.match(html, /recurring subscription/);
@@ -294,8 +295,9 @@ test("Admin Settings configuration snapshot redacts environment values and label
   assert.equal(billing.find((entry) => entry.label === "Recurring provider plans")?.state, "incomplete");
   const email = groups.get("Email & background jobs") ?? [];
   assert.equal(email.find((entry) => entry.label === "Email delivery")?.state, "incomplete");
-  assert.equal(snapshot.plans.length, 4);
+  assert.equal(snapshot.plans.length, 2);
   assert.equal(snapshot.plans.find((plan) => plan.id === "creator")?.weekly, "₹499");
+  assert.equal(snapshot.plans.find((plan) => plan.id === "pro")?.weekly, "₹999");
   assert.ok(snapshot.groups.flatMap((group) => group.items).every((entry) => entry.liveVerified === false));
 });
 

@@ -51,11 +51,15 @@ test("a created-but-unpaid subscription grants nothing", () => {
   assert.equal(effectivePlanId(base({ status: "authenticated" })), "free");
 });
 
-test("plan change preserves billing interval; interval change needs separate consent", () => {
+test("new plan changes are weekly-only and historical monthly subscriptions stay unchanged", () => {
   const s = base({ status: "active", interval: "weekly" });
-  assert.deepEqual(planChangeRequest(s, "agency"), { planId: "agency", interval: "weekly" });
+  assert.deepEqual(planChangeRequest(s, "pro"), { planId: "pro", interval: "weekly" });
   assert.deepEqual(planChangeRequest(s, "creator", "weekly"), { planId: "creator", interval: "weekly" });
-  assert.throws(() => planChangeRequest(s, "agency", "monthly"), /consent/);
-  assert.throws(() => planChangeRequest(s, "agency", "yearly"), /Unsupported/);
+  assert.throws(() => planChangeRequest(s, "pro", "monthly"), /Unsupported/);
+  assert.throws(() => planChangeRequest(s, "pro", "yearly"), /Unsupported/);
+  assert.throws(() => planChangeRequest(s, "agency"), /no longer available/);
   assert.throws(() => planChangeRequest(s, "gold"), /Unknown plan/);
+  const legacyMonthly = base({ status: "active", interval: "monthly" });
+  assert.equal(legacyMonthly.interval, "monthly");
+  assert.throws(() => planChangeRequest(legacyMonthly, "pro"), /Historical monthly subscriptions remain unchanged/);
 });

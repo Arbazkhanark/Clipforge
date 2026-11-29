@@ -36,7 +36,7 @@ function benefitsFor(currentPlanId: PlanId, activeCycles: number): string[] {
 }
 
 function plansHref(planId: PlanId, activeCycles: number): string {
-  const query = new URLSearchParams({ returnTo: "cycles", currentPlan: planId, activeCycles: String(activeCycles), interval: "monthly" });
+  const query = new URLSearchParams({ returnTo: "cycles", currentPlan: planId, activeCycles: String(activeCycles), interval: "weekly" });
   return `/pricing?${query.toString()}`;
 }
 
