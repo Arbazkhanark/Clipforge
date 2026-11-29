@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCollection, deleteCollection, replaceCollectionMedia, setCollectionArchived, updateCollection, updateCollectionItemSettings, updateCollectionSharedSettings } from "../src/server/handlers/collections.ts";
+import { createCollectionShareLink } from "../src/server/handlers/sharing.ts";
 import { AppError } from "../src/server/errors.ts";
 import { MemoryRepository } from "../src/server/memory-repository.ts";
 import type { RequestContext } from "../src/server/context.ts";
@@ -129,26 +130,50 @@ test("collection membership edits preserve retained item settings and default ne
 
 test("collection owner sees safe sharing-management data; a recipient does not receive the management DTO", async () => {
   const repo = new MemoryRepository();
+  repo.plans.set("owner", "pro");
   const owner = context(repo, "owner");
-  await repo.createCollection({ id: "shared", ownerId: "owner", name: "Shared", visibility: "private", archived: false, mediaIds: [], createdAt: owner.now });
+  await repo.createCollection({ id: "shared", ownerId: "owner", name: "Shared", visibility: "link", archived: false, mediaIds: [], createdAt: owner.now });
   await repo.upsertGrant({ collectionId: "shared", granteeId: "recipient", capabilities: ["view", "use_in_cycle"], status: "active", expiresAt: null, grantedById: "owner" });
+  await createCollectionShareLink(owner, { collectionId: "shared", capabilities: ["view", "import_copy"], expiresAt: new Date("2026-12-01T12:00:00Z").toISOString() });
 
   const ownerDetail = await getCollectionDetail(owner, "shared");
   assert.deepEqual(ownerDetail.sharingManagement?.grants, [{ granteeId: "recipient", capabilities: ["view", "use_in_cycle"], status: "active", expiresAt: null, grantedById: "owner" }]);
   assert.equal(ownerDetail.sharingManagement?.activeRecipients, 1);
-  assert.equal(ownerDetail.sharingManagement?.recipientLimit, 0);
-  assert.equal(ownerDetail.sharingManagement?.expiringGrants, false);
+  assert.equal(ownerDetail.sharingManagement?.recipientLimit, 25);
+  assert.equal(ownerDetail.sharingManagement?.expiringGrants, true);
+  assert.equal(ownerDetail.sharingManagement?.delegatedManagement, true);
+  assert.equal(ownerDetail.shareLinks?.length, 1, "existing links remain visible to their owner");
   const ownerHtml = renderToStaticMarkup(CollectionDetailView({ detail: ownerDetail }));
   assert.match(ownerHtml, /People with collection access/);
   assert.match(ownerHtml, /USER ID<\/span><code>recipient<\/code>/);
-  assert.match(ownerHtml, /Your current plan does not include collection sharing/);
+  assert.doesNotMatch(ownerHtml, /Your current plan does not include collection sharing/);
   assert.match(ownerHtml, /Revoke access/);
+  assert.match(ownerHtml, /Grant access to someone/);
+  assert.match(ownerHtml, /delegated manager/);
+  assert.match(ownerHtml, /Secure share links/);
+  assert.match(ownerHtml, /Create one-time share link/);
+  assert.match(ownerHtml, /Revoke link/);
 
   const recipientDetail = await getCollectionDetail(context(repo, "recipient"), "shared");
   assert.equal(recipientDetail.sharingManagement, undefined);
   assert.equal(JSON.stringify(recipientDetail).includes("sharingManagement"), false);
   assert.equal(JSON.stringify(recipientDetail).includes("granteeId"), false);
   assert.equal(renderToStaticMarkup(CollectionDetailView({ detail: recipientDetail })).includes("People with collection access"), false);
+});
+
+test("Free collection owner sees historical sharing state but no paid sharing creation controls", async () => {
+  const repo = new MemoryRepository();
+  const owner = context(repo, "free-owner");
+  await repo.createCollection({ id: "free-shared", ownerId: "free-owner", name: "Historical share", visibility: "link", archived: false, mediaIds: [], createdAt: owner.now });
+  await repo.upsertGrant({ collectionId: "free-shared", granteeId: "old-recipient", capabilities: ["view"], status: "active", expiresAt: null, grantedById: "free-owner" });
+  const detail = await getCollectionDetail(owner, "free-shared");
+  assert.equal(detail.sharingManagement?.recipientLimit, 0);
+  assert.equal(detail.sharingManagement?.grants[0]?.granteeId, "old-recipient", "existing grant history remains visible");
+  const html = renderToStaticMarkup(CollectionDetailView({ detail }));
+  assert.match(html, /Your current plan does not include collection sharing/);
+  assert.match(html, /Revoke access/);
+  assert.doesNotMatch(html, /Grant access to someone/);
+  assert.doesNotMatch(html, /Create one-time share link/);
 });
 
 test("collection owner gets a bulk template action preselecting every collection video; viewers do not", async () => {

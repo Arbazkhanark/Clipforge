@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resolveDeferredAccessState, resolveEffectiveEntitlement } from "../src/lib/billing/entitlement-resolver.ts";
+import { getPlan } from "../src/lib/billing/catalog.ts";
 
 const now = new Date("2026-11-08T12:00:00.000Z");
 const period = (planId: string, startsAt = new Date(now.getTime() - 1), expiresAt = new Date(now.getTime() + 1)) => ({ planId, startsAt, expiresAt });
@@ -67,4 +68,48 @@ test("recurring entitlements preserve the existing effectivePlanId state rules",
   for (const status of ["halted", "paused", "created"] as const) {
     assert.equal(resolveEffectiveEntitlement({ now, subscription: { ...paid("pro"), status, cancelAtPeriodEnd: false, currentPeriodEnd: null, hasCapturedPayment: false } }).planId, "free");
   }
+});
+
+test("active subscriptions and cancelled-at-period-end subscriptions retain Pro and Creator until paid-through expiry", () => {
+  for (const planId of ["creator", "pro"] as const) {
+    assert.equal(resolveEffectiveEntitlement({ now, subscription: paid(planId) }).planId, planId);
+    assert.equal(resolveEffectiveEntitlement({ now, subscription: {
+      ...paid(planId), status: "cancelled", cancelAtPeriodEnd: true,
+      currentPeriodEnd: new Date(now.getTime() + 1), hasCapturedPayment: true,
+    } }).planId, planId);
+    assert.equal(resolveEffectiveEntitlement({ now, subscription: {
+      ...paid(planId), status: "cancelled", cancelAtPeriodEnd: true,
+      currentPeriodEnd: new Date(now.getTime() - 1), hasCapturedPayment: true,
+    } }).planId, "free");
+    assert.equal(resolveEffectiveEntitlement({ now, subscription: {
+      ...paid(planId), status: "cancelled", cancelAtPeriodEnd: false,
+      currentPeriodEnd: new Date(now.getTime() + 1), hasCapturedPayment: true,
+    } }).planId, "free");
+  }
+});
+
+test("paid-through cancellation requires a captured payment and does not grant Free accounts sharing", () => {
+  assert.equal(resolveEffectiveEntitlement({ now, subscription: {
+    ...paid("pro"), status: "cancelled", cancelAtPeriodEnd: true,
+    currentPeriodEnd: new Date(now.getTime() + 1), hasCapturedPayment: false,
+  } }).planId, "free");
+  assert.equal(resolveEffectiveEntitlement({ now, subscription: {
+    ...paid("free"), status: "cancelled", cancelAtPeriodEnd: true,
+    currentPeriodEnd: new Date(now.getTime() + 1), hasCapturedPayment: true,
+  } }).planId, "free");
+  assert.equal(getPlan(resolveEffectiveEntitlement({ now }).planId).features.collectionSharing, "none");
+});
+
+test("cancelled-at-period-end remains active for deferred access only through the captured paid period", () => {
+  const paidThrough = {
+    ...paid("pro"), status: "cancelled" as const, cancelAtPeriodEnd: true,
+    currentPeriodEnd: new Date(now.getTime() + 1), hasCapturedPayment: true,
+  };
+  assert.equal(resolveDeferredAccessState({ now, subscription: paidThrough }), "active");
+  assert.equal(resolveDeferredAccessState({ now, subscription: {
+    ...paidThrough, currentPeriodEnd: new Date(now.getTime() - 1),
+  } }), "ended");
+  assert.equal(resolveDeferredAccessState({ now, subscription: {
+    ...paidThrough, cancelAtPeriodEnd: false,
+  } }), "ended");
 });

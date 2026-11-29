@@ -6,15 +6,33 @@ import { NOW, inDays } from "./helpers.ts";
 import { MemoryRepository } from "../src/server/memory-repository.ts";
 import type { Capability } from "../src/lib/domain/types.ts";
 
-async function setupPrismaSharing() {
+async function setupPrismaSharing(planId: "creator" | "pro" | "free" = "creator") {
   const db = new FakePrismaClient();
   for (const id of ["owner", "admin", "recipient", "recipient-2", "manager"]) {
     await db.user.create({ data: { id, email: `${id}@example.test`, role: "user" } });
   }
-  await db.subscription.create({ data: { id: "sub-owner", userId: "owner", planId: "creator", interval: "monthly", status: "active", trialEndsAt: null, currentPeriodEnd: inDays(20), cancelAtPeriodEnd: false, razorpaySubscriptionId: null, lastEventAt: 0 } });
+  await db.subscription.create({ data: { id: "sub-owner", userId: "owner", planId, interval: "monthly", status: "active", trialEndsAt: null, currentPeriodEnd: inDays(20), cancelAtPeriodEnd: false, razorpaySubscriptionId: null, lastEventAt: 0 } });
   await db.videoCollection.create({ data: { id: "col", ownerId: "owner", name: "Collection", description: null, visibility: "private", archived: false } });
   return { db, repo: new PrismaRepository(db, () => NOW) };
 }
+
+test("Prisma repository applies the active Pro subscription policy to full grants and keeps Free denied", async () => {
+  const pro = await setupPrismaSharing("pro");
+  assert.equal(await pro.repo.getPlanIdForUser("owner", NOW), "pro");
+  const capabilities = ["view", "use_in_cycle", "import_copy", "download", "manage"] as const;
+  const created = await pro.repo.createOrUpdateCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: "manager", capabilities: [...capabilities], expiresAt: inDays(30), now: NOW });
+  assert.equal(created.status, "applied");
+  if (created.status !== "applied") return;
+  assert.deepEqual(created.grant.capabilities, [...capabilities]);
+  assert.equal(created.grant.expiresAt?.getTime(), inDays(30).getTime());
+  assert.equal((await pro.repo.revokeCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: "manager", now: NOW })).status, "applied");
+  assert.equal((await pro.db.collectionPermission.findUnique({ where: { collectionId_granteeId: { collectionId: "col", granteeId: "manager" } } }))?.["status"], "revoked");
+
+  const free = await setupPrismaSharing("free");
+  const denied = await free.repo.createOrUpdateCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: "recipient", capabilities: ["view"], expiresAt: null, now: NOW });
+  assert.equal(denied.status, "plan_limit");
+  assert.equal(await free.db.collectionPermission.count(), 0);
+});
 
 test("fake-Prisma concurrent sharing grants enforce the owner cap; identical retries do not add audits", async () => {
   const { db, repo } = await setupPrismaSharing();

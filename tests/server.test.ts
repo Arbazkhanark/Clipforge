@@ -346,6 +346,21 @@ test("plan limits for sharing use the OWNER's plan: Free can't share, Creator ca
   assert.equal(pro.repo.grants[0]!.expiresAt?.toISOString(), inDays(3).toISOString());
 });
 
+test("Pro owner can create and revoke a grant with all supported direct permissions", async () => {
+  const { repo, ctxFor } = sharedSetup("pro");
+  const capabilities = ["view", "use_in_cycle", "import_copy", "download", "manage"] as const;
+  await createGrant(ctxFor("owner"), {
+    collectionId: "col1", granteeId: "delegate", capabilities: [...capabilities],
+    expiresAt: inDays(30).toISOString(),
+  });
+  assert.deepEqual(repo.grants[0]?.capabilities, [...capabilities]);
+  assert.equal(repo.grants[0]?.expiresAt?.toISOString(), inDays(30).toISOString());
+  assert.equal(repo.grants[0]?.status, "active");
+  await revokeGrant(ctxFor("owner"), { collectionId: "col1", granteeId: "delegate" });
+  assert.equal(repo.grants[0]?.status, "revoked");
+  assert.deepEqual(repo.audit.map((entry) => entry.action), ["sharing.grant_created", "sharing.grant_revoked"]);
+});
+
 test("concurrent sharing grants are serialized at the owner cap and identical retries do not duplicate audits", async () => {
   const { repo, ctxFor } = sharedSetup("creator");
   const requests = Array.from({ length: 8 }, (_, index) => createGrant(ctxFor("owner"), { collectionId: "col1", granteeId: `recipient-${index}`, capabilities: ["view"] }));

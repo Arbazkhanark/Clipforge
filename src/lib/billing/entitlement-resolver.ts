@@ -70,6 +70,9 @@ export function resolveDeferredAccessState(input: Pick<EffectiveEntitlementInput
   if (!subscription) return "ended";
   if (!validPlan(subscription.planId) || subscription.planId === "free") return "unresolved";
   if (subscription.status === "active" || subscription.status === "pending") return "active";
+  if (subscription.status === "cancelled" && subscription.cancelAtPeriodEnd && subscription.hasCapturedPayment &&
+    subscription.currentPeriodEnd instanceof Date && Number.isFinite(subscription.currentPeriodEnd.getTime()) &&
+    subscription.currentPeriodEnd.getTime() > nowMs) return "active";
   if (subscription.status === "authenticated") {
     if (typeof subscription.trialEndsAt !== "number" || !Number.isFinite(subscription.trialEndsAt)) return "unresolved";
     // An elapsed authentication trial can still be followed by a provider activation event.
@@ -94,9 +97,13 @@ export function resolveEffectiveEntitlement(input: EffectiveEntitlementInput): E
       trialEndsAt: subscription.trialEndsAt,
     }, Math.floor(input.now.getTime() / 1000));
     if (subscription.status === "authenticated" && statePlan !== "free") candidates.push({ planId: statePlan, source: "subscription_trial" });
-    // Preserve the pre-promotion effectivePlanId semantics: active/pending are entitled
-    // independently of PaymentRecord/currentPeriodEnd; authenticated trials use their end time.
+    // Preserve active/pending semantics. A cancellation scheduled for period end retains
+    // access only while its captured paid period is still valid.
     else if (subscription.status === "active" || subscription.status === "pending") {
+      candidates.push({ planId: subscription.planId, source: "recurring_subscription" });
+    } else if (subscription.status === "cancelled" && subscription.cancelAtPeriodEnd && subscription.hasCapturedPayment &&
+      subscription.currentPeriodEnd instanceof Date && Number.isFinite(subscription.currentPeriodEnd.getTime()) &&
+      subscription.currentPeriodEnd.getTime() > input.now.getTime()) {
       candidates.push({ planId: subscription.planId, source: "recurring_subscription" });
     }
   }

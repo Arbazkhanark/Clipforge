@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { MemoryRepository } from "../src/server/memory-repository.ts";
 import { PrismaRepository } from "../src/server/prisma/prisma-repository.ts";
 import { FakePrismaClient } from "./helpers/fake-prisma.ts";
-import { NOW, makeMedia } from "./helpers.ts";
+import { NOW, inDays, makeMedia } from "./helpers.ts";
 import type { RequestContext } from "../src/server/context.ts";
 import type { Runtime } from "../src/server/runtime.ts";
 import { createCollectionShareLink, revokeCollectionShareLink, updateCollectionShareLink } from "../src/server/handlers/sharing.ts";
@@ -97,10 +97,34 @@ test("share-link creation obeys owner plan, requires view, forbids manage, and c
   await assert.rejects(() => createCollectionShareLink(owner, { collectionId: "link-col", capabilities: ["view"], expiresAt: new Date(NOW.getTime() - 1).toISOString() }), (error: unknown) => error instanceof AppError && error.status === 422);
   repo.plans.set("owner", "free");
   await assert.rejects(() => createCollectionShareLink(owner, { collectionId: "link-col", capabilities: ["view"] }), (error: unknown) => error instanceof AppError && error.status === 403);
+  assert.equal(repo.collectionShareLinks.size, 0, "Free remains unable to create a link");
   repo.plans.set("owner", "creator");
   await assert.rejects(() => createCollectionShareLink(owner, { collectionId: "link-col", capabilities: ["view"], expiresAt: new Date(NOW.getTime() + 86_400_000).toISOString() }), (error: unknown) => error instanceof AppError && error.status === 403);
-  assert.equal(repo.collectionShareLinks.size, 0);
-  assert.equal(repo.audit.length, 0);
+  assert.equal(repo.collectionShareLinks.size, 0, "a rejected Creator expiry does not create a link");
+  const creatorLink = await createCollectionShareLink(owner, { collectionId: "link-col", capabilities: ["view"], expiresAt: null });
+  assert.ok(creatorLink.path.startsWith("/shared/"), "Creator keeps basic non-expiring share links");
+  assert.equal(repo.collectionShareLinks.size, 1);
+});
+
+test("Pro can create, view, update, and revoke an expiring share link while existing links remain intact", async () => {
+  const repo = await memoryFixture();
+  const owner = context(repo, "owner");
+  const originalExpiry = new Date(NOW.getTime() + 3 * 86_400_000);
+  const created = await createCollectionShareLink(owner, { collectionId: "link-col", capabilities: ["view", "import_copy", "download"], expiresAt: originalExpiry.toISOString() });
+  const token = created.path.slice("/shared/".length);
+  const persisted = [...repo.collectionShareLinks.values()][0]!;
+  assert.deepEqual(persisted.capabilities, ["view", "import_copy", "download"]);
+  assert.equal(persisted.expiresAt?.getTime(), originalExpiry.getTime());
+  assert.equal((await getCollectionDetail(owner, "link-col")).shareLinks?.length, 1);
+
+  const nextExpiry = new Date(NOW.getTime() + 10 * 86_400_000);
+  assert.equal((await updateCollectionShareLink(owner, { collectionId: "link-col", shareLinkId: persisted.id, capabilities: ["view", "import_copy"], expiresAt: nextExpiry.toISOString() })).status, "updated");
+  assert.deepEqual((await repo.getCollectionShareLinkByTokenHash(persisted.tokenHash))?.capabilities, ["view", "import_copy"]);
+  assert.equal((await repo.getCollectionShareLinkByTokenHash(persisted.tokenHash))?.expiresAt?.getTime(), nextExpiry.getTime());
+  assert.deepEqual(await revokeCollectionShareLink(owner, { collectionId: "link-col", shareLinkId: persisted.id }), { id: persisted.id, status: "revoked" });
+  await assert.rejects(() => getSharedCollectionDetail(context(repo, "recipient"), token), (error: unknown) => error instanceof AppError && error.status === 404);
+  assert.equal((await getCollectionDetail(owner, "link-col")).shareLinks?.[0]?.revokedAt instanceof Date, true, "owner can still see the revoked historical link");
+  assert.deepEqual(repo.audit.map((entry) => entry.action), ["sharing.share_link_created", "sharing.share_link_updated", "sharing.share_link_revoked"]);
 });
 
 test("owner UI lists safe link metadata only; link recipient UI exposes no management controls", async () => {
@@ -128,9 +152,12 @@ test("fake-Prisma share-link create, edit, revoke and audit writes are atomic an
   await db.videoCollection.create({ data: { id: "col", ownerId: "owner", name: "Collection", description: null, visibility: "link", archived: false } });
   const repo = new PrismaRepository(db, () => NOW);
   const { token, tokenHash } = generateShareToken();
-  const created = await repo.createCollectionShareLink({ id: "link", collectionId: "col", ownerId: "owner", tokenHash, capabilities: ["view"], expiresAt: null, now: NOW });
+  const proExpiry = inDays(3);
+  const created = await repo.createCollectionShareLink({ id: "link", collectionId: "col", ownerId: "owner", tokenHash, capabilities: ["view", "import_copy", "download"], expiresAt: proExpiry, now: NOW });
   assert.equal(created.status, "created");
   if (created.status !== "created") return;
+  assert.deepEqual(created.link.capabilities, ["view", "import_copy", "download"]);
+  assert.equal(created.link.expiresAt?.getTime(), proExpiry.getTime(), "active Pro subscription permits an expiring link");
   assert.ok(!("tokenHash" in created.link));
   assert.equal((await repo.getCollectionShareLinkByTokenHash(tokenHash))?.tokenHash, tokenHash);
   assert.equal((await repo.listCollectionShareLinksForOwner("col", "recipient")).length, 0);
