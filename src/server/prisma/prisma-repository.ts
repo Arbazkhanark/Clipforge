@@ -26,7 +26,8 @@ import { decideSettledCycle, itemsEligibleForRepeat } from "../../lib/domain/pub
 import { evaluateInstagramEligibility } from "../../lib/integrations/instagram-eligibility.ts";
 import { accessPeriodEnd } from "../../lib/billing/access-period.ts";
 import { resolveDeferredAccessState, resolveEffectiveEntitlement } from "../../lib/billing/entitlement-resolver.ts";
-import { planGrantCreation, planGrantRevocation } from "../../lib/domain/sharing-management.ts";
+import { getSharingActorRole, planGrantCreation, planGrantRevocation } from "../../lib/domain/sharing-management.ts";
+import { normaliseEmail } from "../auth/auth-service.ts";
 import { mediaKeyFor, stagingKeyFor } from "../storage/media-storage.ts";
 import { canAddVideoToCycle, canCreateAccessRequest, canImportVideo, decideAccessRequest, getCollectionCapabilities, validateShareLinkSettings } from "../../lib/domain/sharing-permissions.ts";
 import { calculateDiscountAmounts, normalizePromotionCode, promotionRedemptionTransitionAllowed, samePromotionDefinition, validDiscountSnapshot, validPromotionEventMetadata, validPromotionRecord } from "../../lib/domain/promotions.ts";
@@ -2469,14 +2470,24 @@ export class PrismaRepository implements Repository {
         let ownerPlanId: PlanId;
         try { ownerPlanId = await this.effectivePlanIdInTransaction(tx, ownerId, input.now, true); }
         catch (error) { if (!isPromotionSchemaUnavailable(error)) throw error; ownerPlanId = await this.effectivePlanIdInTransaction(tx, ownerId, input.now, false); }
-        const decision = planGrantCreation({ actorId: input.actorId, granteeId: input.granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy: getPlan(ownerPlanId).sharing, now: input.now });
+        const policy = getPlan(ownerPlanId).sharing;
+        let granteeId: string;
+        if (input.recipientEmail !== undefined) {
+          if (getSharingActorRole(input.actorId, collection, grants, policy, input.now) === "none") return { status: "forbidden" as const, reason: "You are not allowed to manage sharing for this collection." };
+          const recipient = await tx.user.findUnique({ where: { email: normaliseEmail(input.recipientEmail) }, select: { id: true } });
+          if (!recipient) return { status: "recipient_not_found" as const };
+          granteeId = String(recipient["id"]);
+        } else {
+          granteeId = input.granteeId;
+        }
+        const decision = planGrantCreation({ actorId: input.actorId, granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy, now: input.now });
         if (!decision.ok) return { status: decision.code === "plan_limit" ? "plan_limit" as const : decision.code === "invalid" ? "invalid" as const : "forbidden" as const, reason: decision.reason };
-        const old = grants.find((grant) => grant.granteeId === input.granteeId);
+        const old = grants.find((grant) => grant.granteeId === granteeId);
         const sameCapabilities = old && old.capabilities.length === decision.grant.capabilities.length && [...old.capabilities].sort().every((value, index) => value === [...decision.grant.capabilities].sort()[index]);
         if (old?.status === "active" && old.grantedById === decision.grant.grantedById && old.expiresAt?.getTime() === decision.grant.expiresAt?.getTime() && sameCapabilities) return { status: "existing" as const, grant: old };
         const data = grantToRow(decision.grant);
         const saved = await tx.collectionPermission.upsert({
-          where: { collectionId_granteeId: { collectionId: input.collectionId, granteeId: input.granteeId } },
+          where: { collectionId_granteeId: { collectionId: input.collectionId, granteeId } },
           create: data,
           update: { capabilities: data["capabilities"], status: "active", expiresAt: data["expiresAt"], grantedById: data["grantedById"], revokedAt: null },
         });

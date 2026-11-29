@@ -791,13 +791,14 @@ function SharingManagement({ detail }: { detail: CollectionDetail }) {
             <input type="hidden" name="collectionId" value={collection.id} />
 
             <label className="collection-form-field">
-              <span>Recipient user ID</span>
+              <span>Recipient email address</span>
               <input
-                name="granteeId"
+                name="recipientEmail"
+                type="email"
                 required
-                maxLength={64}
-                pattern="[A-Za-z0-9_-]{1,64}"
-                placeholder="Enter recipient user ID"
+                maxLength={320}
+                autoComplete="email"
+                placeholder="name@example.com"
               />
             </label>
 

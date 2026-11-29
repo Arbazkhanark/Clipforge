@@ -68,6 +68,7 @@ export const FLASH_ERRORS = {
   auth_not_available: "Sign-in is not available in this build.",
   password_auth_disabled: "Email and password authentication is disabled. Continue with Google sign-in.",
   validation_failed: "Some of the fields are not valid. Check them and try again.",
+  recipient_not_found: "No registered ClipForge account matches that email address.",
   not_authenticated: "Please sign in first.",
   database_unavailable: "The database could not confirm that operation. It may not have been saved; check again before retrying.",
   not_found: "We could not find that, or you do not have access to it.",

@@ -16,7 +16,8 @@ import { applySubscriptionEvent, hasPaidEntitlements, type SubscriptionStatus } 
 import { accessPeriodEnd } from "../lib/billing/access-period.ts";
 import { resolveDeferredAccessState, resolveEffectiveEntitlement } from "../lib/billing/entitlement-resolver.ts";
 import { parseEditingSettings } from "../lib/domain/editing-settings.ts";
-import { planGrantCreation, planGrantRevocation } from "../lib/domain/sharing-management.ts";
+import { getSharingActorRole, planGrantCreation, planGrantRevocation } from "../lib/domain/sharing-management.ts";
+import { normaliseEmail } from "./auth/auth-service.ts";
 import { canAddVideoToCycle, canCreateAccessRequest, canImportVideo, decideAccessRequest, getCollectionCapabilities, validateShareLinkSettings } from "../lib/domain/sharing-permissions.ts";
 import { mediaKeyFor, stagingKeyFor } from "./storage/media-storage.ts";
 import { calculateDiscountAmounts, normalizePromotionCode, promotionRedemptionTransitionAllowed, samePromotionDefinition, validDiscountSnapshot, validPromotionEventMetadata, validPromotionRecord } from "../lib/domain/promotions.ts";
@@ -49,6 +50,7 @@ export class MemoryRepository implements Repository {
   complimentaryAccessGrants = new Map<string, ComplimentaryAccessGrantRecord>();
   complimentaryAccessEvents = new Map<string, ComplimentaryAccessEventRecord>();
   userRoles = new Map<string, "user" | "admin">();
+  syntheticUsersByEmail = new Map<string, { id: string; email: string }>();
   verifiedUsers = new Set<string>();
   private promotionSequence = 0n;
   private promotionLocks = new Map<string, Promise<void>>();
@@ -101,6 +103,7 @@ export class MemoryRepository implements Repository {
 
   /** Test/demo seed helper; production authorization still reads the persisted user role. */
   setUserRole(userId: string, role: "user" | "admin"): void { this.userRoles.set(userId, role); }
+  registerSyntheticUser(userId: string, email: string): void { this.syntheticUsersByEmail.set(normaliseEmail(email), { id: userId, email: normaliseEmail(email) }); this.userRoles.set(userId, "user"); }
   setUserEmailVerified(userId: string, verified = true): void { if (verified) this.verifiedUsers.add(userId); else this.verifiedUsers.delete(userId); }
   private async withPromotionLock<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = this.promotionLocks.get(key) ?? Promise.resolve();
@@ -1911,13 +1914,22 @@ export class MemoryRepository implements Repository {
       const grants = this.grants.filter((grant) => grant.collectionId === collection.id);
       if (!getCollectionCapabilities(input.actorId, collection, grants, input.now).has("view")) return { status: "not_found" };
       const policy = getPlan(this.resolvePlanIdForUser(collection.ownerId, input.now)).sharing;
-      const decision = planGrantCreation({ actorId: input.actorId, granteeId: input.granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy, now: input.now });
+      let granteeId: string;
+      if (input.recipientEmail !== undefined) {
+        if (getSharingActorRole(input.actorId, collection, grants, policy, input.now) === "none") return { status: "forbidden", reason: "You are not allowed to manage sharing for this collection." };
+        const recipient = this.syntheticUsersByEmail.get(normaliseEmail(input.recipientEmail));
+        if (!recipient) return { status: "recipient_not_found" };
+        granteeId = recipient.id;
+      } else {
+        granteeId = input.granteeId;
+      }
+      const decision = planGrantCreation({ actorId: input.actorId, granteeId, collection, existingGrants: grants, capabilities: input.capabilities, expiresAt: input.expiresAt, policy, now: input.now });
       if (!decision.ok) return { status: decision.code === "plan_limit" ? "plan_limit" : decision.code === "invalid" ? "invalid" : "forbidden", reason: decision.reason };
-      const index = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === input.granteeId);
+      const index = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === granteeId);
       const oldGrant = index >= 0 ? clone(this.grants[index]!) : null;
       const sameCapabilities = (left: string[], right: string[]) => left.length === right.length && [...left].sort().every((value, position) => value === [...right].sort()[position]);
       if (oldGrant?.status === "active" && oldGrant.grantedById === decision.grant.grantedById && oldGrant.expiresAt?.getTime() === decision.grant.expiresAt?.getTime() && sameCapabilities(oldGrant.capabilities, decision.grant.capabilities)) return { status: "existing", grant: oldGrant };
-      const entry: AuditEntry = { actorId: input.actorId, action: "sharing.grant_created", entityType: "VideoCollection", entityId: collection.id, metadata: { granteeId: input.granteeId, capabilities: decision.grant.capabilities, expiresAt: input.expiresAt?.toISOString() ?? null } };
+      const entry: AuditEntry = { actorId: input.actorId, action: "sharing.grant_created", entityType: "VideoCollection", entityId: collection.id, metadata: { granteeId, capabilities: decision.grant.capabilities, expiresAt: input.expiresAt?.toISOString() ?? null } };
       const auditRow = clone(entry);
       let auditInserted = false;
       try {
@@ -1928,7 +1940,7 @@ export class MemoryRepository implements Repository {
         return { status: "applied", grant: clone(decision.grant) };
       } catch (error) {
         if (oldGrant) this.grants[index] = oldGrant;
-        else { const inserted = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === input.granteeId); if (inserted >= 0) this.grants.splice(inserted, 1); }
+        else { const inserted = this.grants.findIndex((grant) => grant.collectionId === collection.id && grant.granteeId === granteeId); if (inserted >= 0) this.grants.splice(inserted, 1); }
         if (auditInserted) { const auditIndex = this.audit.indexOf(auditRow); if (auditIndex >= 0) this.audit.splice(auditIndex, 1); }
         throw error;
       }

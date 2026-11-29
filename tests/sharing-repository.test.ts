@@ -34,6 +34,36 @@ test("Prisma repository applies the active Pro subscription policy to full grant
   assert.equal(await free.db.collectionPermission.count(), 0);
 });
 
+test("Prisma grant repository normalizes recipient emails, selects only the user ID, and checks authorization first", async () => {
+  const { db, repo } = await setupPrismaSharing("pro");
+  const originalFindUnique = db.user.findUnique.bind(db.user);
+  let emailLookupCount = 0;
+  let emailLookupSelect: Record<string, boolean> | undefined;
+  db.user.findUnique = async (args) => {
+    if (typeof args.where["email"] === "string") {
+      emailLookupCount += 1;
+      emailLookupSelect = args.select;
+    }
+    return originalFindUnique(args);
+  };
+
+  const input = { collectionId: "col", actorId: "owner", recipientEmail: "  RECIPIENT@EXAMPLE.TEST ", capabilities: ["view"] as Capability[], expiresAt: null, now: NOW };
+  const created = await repo.createOrUpdateCollectionGrant(input);
+  assert.equal(created.status, "applied");
+  assert.equal(emailLookupCount, 1);
+  assert.deepEqual(emailLookupSelect, { id: true });
+  assert.equal(await db.collectionPermission.count({ where: { collectionId: "col", granteeId: "recipient" } }), 1);
+
+  const duplicate = await repo.createOrUpdateCollectionGrant(input);
+  assert.equal(duplicate.status, "existing");
+  assert.equal(await db.collectionPermission.count({ where: { collectionId: "col", granteeId: "recipient" } }), 1);
+  assert.equal(await db.auditLog.count({ where: { action: "sharing.grant_created" } }), 1);
+
+  const unauthorized = await repo.createOrUpdateCollectionGrant({ ...input, actorId: "recipient-2" });
+  assert.equal(unauthorized.status, "not_found");
+  assert.equal(emailLookupCount, 2, "unauthorized actor must be rejected before recipient-email lookup");
+});
+
 test("fake-Prisma concurrent sharing grants enforce the owner cap; identical retries do not add audits", async () => {
   const { db, repo } = await setupPrismaSharing();
   const results = await Promise.all(Array.from({ length: 8 }, (_, index) => repo.createOrUpdateCollectionGrant({ collectionId: "col", actorId: "owner", granteeId: `recipient-${index}`, capabilities: ["view"], expiresAt: null, now: NOW })));
