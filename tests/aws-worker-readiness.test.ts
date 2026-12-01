@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
-import { assertWebDatabaseIdentity, assertWorkerDatabaseIdentity, parseSafeDatabaseTarget, WorkerDatabaseIdentityError } from "../src/server/workers/database-identity-guard.ts";
+import { assertConsolidatedWorkerStagingDatabaseIdentity, assertWebDatabaseIdentity, assertWorkerDatabaseIdentity, parseSafeDatabaseTarget, WorkerDatabaseIdentityError } from "../src/server/workers/database-identity-guard.ts";
 import { getRuntime, setDatabaseConnectorForTests, setRuntimeForTests } from "../src/server/runtime.ts";
 import { runContinuousWorker, type WorkerSignals } from "../src/server/workers/continuous-worker.ts";
 import { createPrismaClient } from "../src/server/prisma/create-client.ts";
@@ -44,6 +44,71 @@ test("deployed database URL accepts approved non-routing options and encoded saf
     CLIPFORGE_EXPECTED_DATABASE_NAME: "clipforge_dev",
     CLIPFORGE_EXPECTED_DATABASE_PORT: "5432",
   }));
+});
+
+test("consolidated worker requires independently pinned staging database identity and fixed staging role", () => {
+  const staging = {
+    NODE_ENV: "production",
+    CLIPFORGE_DEPLOYMENT_ENV: "staging",
+    CLIPFORGE_RENDER_CONSOLIDATED_WORKER_ENABLED: "true",
+    DATABASE_URL: "postgresql://clipforge_staging_worker:synthetic-password@db.staging.example:5432/clipforge_stage?sslmode=require",
+    CLIPFORGE_EXPECTED_DATABASE_HOST: "db.staging.example",
+    CLIPFORGE_EXPECTED_DATABASE_NAME: "clipforge_stage",
+    CLIPFORGE_EXPECTED_DATABASE_PORT: "5432",
+    CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_HOST: "db.staging.example",
+    CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_NAME: "clipforge_stage",
+    CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_PORT: "5432",
+  };
+  assert.doesNotThrow(() => assertConsolidatedWorkerStagingDatabaseIdentity(staging));
+
+  const missingIdentity = [
+    { ...staging, DATABASE_URL: undefined },
+    { ...staging, CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_HOST: undefined },
+    { ...staging, CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_NAME: undefined },
+    { ...staging, CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_PORT: undefined },
+    { ...staging, CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_HOST: "different.staging.example" },
+    { ...staging, CLIPFORGE_EXPECTED_DATABASE_HOST: undefined },
+    { ...staging, CLIPFORGE_EXPECTED_DATABASE_NAME: undefined },
+    { ...staging, CLIPFORGE_EXPECTED_DATABASE_PORT: undefined },
+  ];
+  for (const env of missingIdentity) {
+    assert.throws(() => assertConsolidatedWorkerStagingDatabaseIdentity(env), WorkerDatabaseIdentityError);
+  }
+  for (const env of [
+    { ...staging, NODE_ENV: "development" },
+    { ...staging, CLIPFORGE_DEPLOYMENT_ENV: "production" },
+    { ...staging, CLIPFORGE_RENDER_CONSOLIDATED_WORKER_ENABLED: "false" },
+    { ...staging, DATABASE_URL: "postgresql://another_role:synthetic-password@db.staging.example:5432/clipforge_stage" },
+  ]) {
+    assert.throws(() => assertConsolidatedWorkerStagingDatabaseIdentity(env), (error: unknown) => {
+      assert.ok(error instanceof WorkerDatabaseIdentityError);
+      assert.doesNotMatch(error.message, /synthetic-password|db\.staging|postgresql|clipforge_staging_worker/);
+      return true;
+    });
+  }
+});
+
+test("consolidated worker cannot use production target even when general pins point to production", () => {
+  const staging = {
+    NODE_ENV: "production",
+    CLIPFORGE_DEPLOYMENT_ENV: "staging",
+    CLIPFORGE_RENDER_CONSOLIDATED_WORKER_ENABLED: "true",
+    DATABASE_URL: "postgresql://clipforge_staging_worker:synthetic-password@db.staging.example:5432/clipforge_stage",
+    CLIPFORGE_EXPECTED_DATABASE_HOST: "db.production.example",
+    CLIPFORGE_EXPECTED_DATABASE_NAME: "clipforge_prod",
+    CLIPFORGE_EXPECTED_DATABASE_PORT: "5432",
+    CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_HOST: "db.staging.example",
+    CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_NAME: "clipforge_stage",
+    CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_PORT: "5432",
+  };
+  assert.throws(() => assertConsolidatedWorkerStagingDatabaseIdentity(staging), WorkerDatabaseIdentityError);
+
+  assert.throws(() => assertConsolidatedWorkerStagingDatabaseIdentity({
+    ...staging,
+    CLIPFORGE_EXPECTED_DATABASE_HOST: "db.production.example",
+    CLIPFORGE_EXPECTED_DATABASE_NAME: "clipforge_prod",
+    DATABASE_URL: "postgresql://clipforge_staging_worker:synthetic-password@db.production.example:5432/clipforge_prod",
+  }), WorkerDatabaseIdentityError);
 });
 
 test("safe database target parser decodes username and exposes no password field", () => {

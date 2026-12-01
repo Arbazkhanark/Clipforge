@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { MemoryRepository } from "../src/server/memory-repository.ts";
+import { PrismaRepository } from "../src/server/prisma/prisma-repository.ts";
 import { runNextMediaVerificationJob } from "../src/server/media-verification.ts";
 import { mediaVerificationRoute } from "../src/server/media-verification-route.ts";
 import { mediaKeyFor, stagingKeyFor } from "../src/server/storage/media-storage.ts";
 import { MemoryMediaStorage } from "../src/server/storage/memory-storage.ts";
 import { mediaVerificationLoadingCopy } from "../src/components/MediaVerificationStatus.tsx";
 import type { MediaVerificationJobRecord } from "../src/server/repository.ts";
+import type { PrismaClientLike } from "../src/server/prisma/prisma-client-like.ts";
 import type { Runtime } from "../src/server/runtime.ts";
 
-const now = new Date("2026-11-15T12:00:00.000Z");
+const now = new Date();
 test("status polling failures are visible and indicate automatic retry", () => {
   assert.deepEqual(mediaVerificationLoadingCopy(false), { label: "Checking", description: "Verification status is loading." });
   assert.deepEqual(mediaVerificationLoadingCopy(true), { label: "Status unavailable", description: "Verification status could not be loaded. Retrying automatically." });
@@ -94,6 +96,95 @@ test("expired worker lease is reclaimed after interruption and completes under t
   assert.equal(await runNextMediaVerificationJob({ ...f.ctx, now: recoveredAt }, "recovery-worker"), "verified");
   assert.equal((await f.repo.getMediaVerificationForOwner("owner", f.mediaId))?.status, "verified");
   assert.equal(f.repo.mediaVerificationJobs.get(f.job.id)?.attempts, 2);
+});
+
+test("an expired media-verification lease cannot heartbeat, complete, or fail before reclaim", async () => {
+  const f = await fixture();
+  const claim = await f.repo.claimNextMediaVerificationJob({ workerId: "expired-worker", now, leaseSeconds: 30 });
+  assert.ok(claim?.lockToken);
+  const expiredAt = new Date(now.getTime() + 30_000);
+  const current = f.repo.mediaVerificationJobs.get(f.job.id)!;
+
+  assert.equal(await f.repo.updateMediaVerificationJob({ id: current.id, ownerId: current.ownerId, lockToken: claim.lockToken!, now: expiredAt, leaseSeconds: 30, payload: { stage: "late" } }), false);
+  assert.equal(await f.repo.completeMediaVerificationJob({ id: current.id, ownerId: current.ownerId, lockToken: claim.lockToken!, finishedAt: expiredAt, payload: { stage: "late" }, width: 160, height: 120, durationMs: 1_000 }), false);
+  assert.equal(await f.repo.failMediaVerificationJob({ id: current.id, ownerId: current.ownerId, lockToken: claim.lockToken!, now: expiredAt, payload: { stage: "late" }, errorMessage: "late failure" }), false);
+  assert.equal(f.repo.mediaVerificationJobs.get(f.job.id)?.status, "running");
+  assert.equal(f.repo.mediaVerificationJobs.get(f.job.id)?.lockToken, claim.lockToken);
+  assert.equal((await f.repo.getMedia(f.mediaId))?.validation, "incomplete");
+});
+
+test("Prisma lease mutations use PostgreSQL time when a worker clock is behind an expired lease", async () => {
+  const applicationNow = new Date("2020-01-01T00:00:00.000Z");
+  const databaseNow = new Date("2026-11-30T12:00:00.000Z");
+  const expiredLease = new Date(databaseNow.getTime() - 1);
+  assert.ok(applicationNow < expiredLease && expiredLease < databaseNow);
+  const statements: { sql: string; values: unknown[] }[] = [];
+  let client: PrismaClientLike;
+  client = {
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join("?");
+      statements.push({ sql, values });
+      // Simulate the database predicate: a worker-supplied timestamp would still
+      // consider this lease valid, but PostgreSQL's later wall clock has expired it.
+      const usesDatabaseClock = sql.includes('"lockExpiresAt" > clock_timestamp()');
+      const comparedTime = usesDatabaseClock ? databaseNow : values.find((value): value is Date => value instanceof Date) ?? applicationNow;
+      return expiredLease > comparedTime ? [{ id: "job1", mediaAssetId: "asset1" }] : [];
+    },
+    $transaction: async <T>(work: (tx: PrismaClientLike) => Promise<T>): Promise<T> => work(client),
+    mediaAsset: { updateMany: async () => ({ count: 1 }) },
+  } as unknown as PrismaClientLike;
+  const repo = new PrismaRepository(client);
+
+  assert.equal(await repo.updateMediaVerificationJob({ id: "job1", ownerId: "owner", lockToken: "fence", now: applicationNow, leaseSeconds: 30, payload: { stage: "late" } }), false);
+  assert.equal(await repo.completeMediaVerificationJob({ id: "job1", ownerId: "owner", lockToken: "fence", finishedAt: applicationNow, payload: { stage: "late" }, width: 160, height: 120, durationMs: 1_000 }), false);
+  assert.equal(await repo.failMediaVerificationJob({ id: "job1", ownerId: "owner", lockToken: "fence", now: applicationNow, payload: { stage: "late" }, errorMessage: "late failure" }), false);
+
+  assert.equal(statements.length, 3);
+  for (const statement of statements) {
+    assert.match(statement.sql, /"lockExpiresAt" > clock_timestamp\(\)/);
+    assert.equal(statement.values.some((value) => value instanceof Date && value.getTime() === applicationNow.getTime()), false);
+  }
+});
+
+test("Prisma media-verification lease issuance uses database time rather than the caller clock", async () => {
+  const applicationNow = new Date("2020-01-01T00:00:00.000Z");
+  const databaseNow = new Date("2026-11-30T12:00:00.000Z");
+  const statements: { sql: string; values: unknown[] }[] = [];
+  const candidate = { id: "job1", ownerId: "owner", mediaAssetId: "asset1", kind: "media_verification", status: "queued", progressPercent: 0, attempts: 0, idempotencyKey: "media-verification:asset1", lockedBy: null, lockToken: null, lockExpiresAt: null, errorMessage: null, createdAt: databaseNow, finishedAt: null, payload: {} };
+  let client: PrismaClientLike;
+  client = {
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join("?");
+      statements.push({ sql, values });
+      if (sql.includes('SELECT * FROM "ProcessingJob"')) return [candidate];
+      if (sql.includes("RETURNING *")) return [{ ...candidate, status: "running", lockedBy: "worker", lockToken: "new-fence", lockExpiresAt: new Date(databaseNow.getTime() + 30_000), attempts: 1 }];
+      return [];
+    },
+    $transaction: async <T>(work: (tx: PrismaClientLike) => Promise<T>): Promise<T> => work(client),
+  } as unknown as PrismaClientLike;
+  const claimed = await new PrismaRepository(client).claimNextMediaVerificationJob({ workerId: "worker", now: applicationNow, leaseSeconds: 30, jobId: "job1" });
+
+  assert.equal(claimed?.status, "running");
+  assert.ok(claimed?.lockExpiresAt);
+  assert.ok(claimed!.lockExpiresAt!.getTime() > databaseNow.getTime());
+  assert.ok(statements.some(({ sql }) => sql.includes('"lockExpiresAt" <= clock_timestamp()')));
+  const claimUpdate = statements.find(({ sql }) => sql.includes("RETURNING *"));
+  assert.ok(claimUpdate);
+  assert.match(claimUpdate.sql, /clock_timestamp\(\) \+ make_interval\(secs => \?::double precision\)/);
+  assert.equal(claimUpdate.values.some((value) => value instanceof Date && value.getTime() === applicationNow.getTime()), false);
+});
+
+test("post-claim media lookup failure is persisted as a retryable database job failure", async () => {
+  const f = await fixture();
+  f.repo.getMedia = async () => { throw new Error("synthetic transient repository read failure"); };
+
+  assert.equal(await runNextMediaVerificationJob(f.ctx, "lookup-failure-worker"), "failed");
+  const job = f.repo.mediaVerificationJobs.get(f.job.id)!;
+  assert.equal(job.attempts, 1);
+  assert.equal(job.status, "queued");
+  assert.equal(job.lockToken, null);
+  assert.equal(job.errorMessage, "Media verification could not read the media record.");
+  assert.equal((job.payload as Record<string, unknown>)?.["errorCode"], "database_unavailable");
 });
 
 test("expired jobs after multiple worker interruptions remain reclaimable until the bounded attempt limit", async () => {

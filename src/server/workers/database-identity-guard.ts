@@ -9,6 +9,8 @@ export class WorkerDatabaseIdentityError extends Error {
 
 export type DatabaseTarget = { host: string; database: string; port: number; username: string };
 
+const CONSOLIDATED_WORKER_STAGING_DATABASE_ROLE = "clipforge_staging_worker";
+
 const SAFE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?))*$/;
 const SAFE_QUERY_PARAMETERS = new Set([
   "application_name", "channel_binding", "connect_timeout", "schema", "ssl", "sslcert", "sslkey", "sslmode",
@@ -81,6 +83,40 @@ function assertIdentity(env: Environment, databaseUrl: string | undefined): void
   if (expectedPort < 1 || expectedPort > 65535) throw new WorkerDatabaseIdentityError();
   const target = parseSafeDatabaseTarget(databaseUrl);
   if (target.host !== expectedHost || target.database !== expectedDatabase || target.port !== expectedPort) throw new WorkerDatabaseIdentityError();
+}
+
+/**
+ * Adds an independent staging-only boundary for the consolidated Render worker.
+ * The dedicated staging pins must be provisioned separately from the general
+ * deployment pins; requiring them to agree prevents a mistaken production value
+ * in the general pins from authorizing a production connection.
+ */
+export function assertConsolidatedWorkerStagingDatabaseIdentity(env: Environment = process.env): void {
+  if (env["NODE_ENV"] !== "production" || env["CLIPFORGE_DEPLOYMENT_ENV"] !== "staging" ||
+      env["CLIPFORGE_RENDER_CONSOLIDATED_WORKER_ENABLED"] !== "true" || !env["DATABASE_URL"]?.trim()) {
+    throw new WorkerDatabaseIdentityError();
+  }
+
+  const stagingHost = env["CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_HOST"]?.trim().toLowerCase();
+  const stagingDatabase = env["CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_NAME"]?.trim();
+  const stagingPortRaw = env["CLIPFORGE_RENDER_CONSOLIDATED_STAGING_DATABASE_PORT"]?.trim();
+  if (!stagingHost || !SAFE_HOST.test(stagingHost) || !stagingDatabase || /[\/?#\u0000-\u001f]/.test(stagingDatabase) ||
+      !stagingPortRaw || !/^[1-9][0-9]{0,4}$/.test(stagingPortRaw)) {
+    throw new WorkerDatabaseIdentityError();
+  }
+  const stagingPort = Number(stagingPortRaw);
+  if (stagingPort < 1 || stagingPort > 65535) throw new WorkerDatabaseIdentityError();
+
+  const generalHost = env["CLIPFORGE_EXPECTED_DATABASE_HOST"]?.trim().toLowerCase();
+  const generalDatabase = env["CLIPFORGE_EXPECTED_DATABASE_NAME"]?.trim();
+  const generalPort = env["CLIPFORGE_EXPECTED_DATABASE_PORT"]?.trim();
+  const target = parseSafeDatabaseTarget(env["DATABASE_URL"]);
+  if (!generalHost || !generalDatabase || !generalPort ||
+      stagingHost !== generalHost || stagingDatabase !== generalDatabase || stagingPortRaw !== generalPort ||
+      target.host !== stagingHost || target.database !== stagingDatabase || target.port !== stagingPort ||
+      target.username !== CONSOLIDATED_WORKER_STAGING_DATABASE_ROLE) {
+    throw new WorkerDatabaseIdentityError();
+  }
 }
 
 /** Fail closed for production workers; local and test workers retain their current workflows. */

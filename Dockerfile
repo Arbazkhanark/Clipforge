@@ -99,6 +99,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 USER node
 CMD ["node", "--import", "tsx", "scripts/run-render-worker.ts"]
 
+FROM worker-runtime AS worker-render-consolidated
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+USER node
+RUN ffmpeg -version >/dev/null && ffprobe -version >/dev/null
+CMD ["node", "--import", "tsx", "scripts/run-render-consolidated-worker.ts"]
+
 FROM worker-runtime AS worker-subscription-continuation
 CMD ["node", "--import", "tsx", "scripts/run-subscription-continuation.ts"]
 

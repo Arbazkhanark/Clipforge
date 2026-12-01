@@ -27,6 +27,15 @@ const workerRuntimeLock = JSON.parse(await readFile(new URL("../docker/worker-ru
 const nextConfig = await readFile(new URL("../next.config.ts", import.meta.url), "utf8");
 const awsDockerPreparation = await readFile(new URL("../docs/AWS_DOCKER_PREPARATION.md", import.meta.url), "utf8");
 const mediaImportWorkerLauncher = await readFile(new URL("../scripts/run-media-import-continuous-worker.ts", import.meta.url), "utf8");
+const consolidatedWorkerLauncher = await readFile(new URL("../scripts/run-render-consolidated-worker.ts", import.meta.url), "utf8");
+const renderWorkflowDockerfile = await readFile(new URL("../docker/render-workflow.Dockerfile", import.meta.url), "utf8");
+const renderWorkflowPackage = JSON.parse(await readFile(new URL("../docker/render-workflow-runtime/package.json", import.meta.url), "utf8")) as {
+  dependencies: Record<string, string>;
+};
+const renderWorkflowLock = JSON.parse(await readFile(new URL("../docker/render-workflow-runtime/package-lock.json", import.meta.url), "utf8")) as {
+  lockfileVersion: number;
+  packages: Record<string, { version?: string; dependencies?: Record<string, string>; resolved?: string }>;
+};
 
 test("production container targets map to the existing continuous-worker entrypoints", () => {
   for (const [target, entrypoint] of [
@@ -35,6 +44,7 @@ test("production container targets map to the existing continuous-worker entrypo
     ["worker-media-import", "scripts/run-media-import-continuous-worker.ts"],
     ["worker-media-replacement", "scripts/run-media-replacement-worker.ts"],
     ["worker-render", "scripts/run-render-worker.ts"],
+    ["worker-render-consolidated", "scripts/run-render-consolidated-worker.ts"],
     ["worker-instagram-publishing", "scripts/run-publishing-worker.ts"],
     ["worker-subscription-continuation", "scripts/run-subscription-continuation.ts"],
   ]) {
@@ -52,6 +62,31 @@ test("production container targets map to the existing continuous-worker entrypo
   assert.ok(packageJson.dependencies.tsx, "tsx must be installed in production worker images");
   assert.equal(packageJson.scripts["worker:media-import"], "node --import tsx scripts/run-media-import-continuous-worker.ts");
   assert.equal(packageJson.scripts["worker:media-import:once"], "node --import tsx scripts/run-media-import-worker.ts");
+  assert.equal(packageJson.scripts["worker:render:consolidated"], "node --import tsx scripts/run-render-consolidated-worker.ts");
+});
+
+test("consolidated Render worker is staging opt-in, lease-backed and uses private S3 plus OIDC", () => {
+  assert.match(consolidatedWorkerLauncher, /CLIPFORGE_RENDER_CONSOLIDATED_WORKER_ENABLED.*!== "true"/);
+  assert.match(consolidatedWorkerLauncher, /CLIPFORGE_DEPLOYMENT_ENV.*!== "staging"/);
+  assert.match(consolidatedWorkerLauncher, /assertConsolidatedWorkerStagingDatabaseIdentity\(\)/);
+  assert.match(consolidatedWorkerLauncher, /assertWorkerDatabaseIdentity\(\)/);
+  assert.ok(consolidatedWorkerLauncher.indexOf("assertConsolidatedWorkerStagingDatabaseIdentity()") < consolidatedWorkerLauncher.indexOf("getRuntime()"), "staging identity must be checked before runtime initialization");
+  assert.match(consolidatedWorkerLauncher, /getRuntime\(\)/);
+  assert.match(consolidatedWorkerLauncher, /runtime\.mode !== "database"/);
+  assert.match(consolidatedWorkerLauncher, /media\.storage\.kind !== "s3"/);
+  assert.match(consolidatedWorkerLauncher, /destination\.environment !== "staging"/);
+  assert.match(consolidatedWorkerLauncher, /CLIPFORGE_AWS_CREDENTIAL_MODE.*!== "render_oidc"/);
+  assert.match(consolidatedWorkerLauncher, /runNextMediaImportJob\(/);
+  assert.match(consolidatedWorkerLauncher, /runNextMediaVerificationJob\(/);
+  assert.match(consolidatedWorkerLauncher, /runNextEditedMediaReplacement\(/);
+  assert.match(consolidatedWorkerLauncher, /runNextMediaCleanupJob\(/);
+  assert.match(consolidatedWorkerLauncher, /runNextPersistedRenderJob\(/);
+  assert.match(consolidatedWorkerLauncher, /runConsolidatedWorker\(/);
+  const start = /FROM worker-runtime AS worker-render-consolidated/;
+  const startIndex = dockerfile.search(start);
+  const nextIndex = dockerfile.indexOf("\nFROM ", startIndex + 1);
+  const target = startIndex < 0 ? "" : dockerfile.slice(startIndex, nextIndex < 0 ? undefined : nextIndex);
+  assert.doesNotMatch(target, /CLIPFORGE_RENDER_CONSOLIDATED_WORKER_ENABLED\s*=/);
 });
 
 test("continuous media import launcher uses the guarded persistent runtime and polls without a hot loop on errors", () => {
@@ -154,6 +189,7 @@ test("worker targets retain their required FFmpeg and ffprobe executables", () =
     ["worker-media-import", /FROM worker-runtime AS worker-media-import/],
     ["worker-media-replacement", /FROM worker-runtime AS worker-media-replacement/],
     ["worker-render", /FROM worker-runtime AS worker-render/],
+    ["worker-render-consolidated", /FROM worker-runtime AS worker-render-consolidated/],
     ["worker-instagram-publishing", /FROM worker-runtime AS worker-instagram-publishing/],
     ["worker-subscription-continuation", /FROM worker-runtime AS worker-subscription-continuation/],
   ] as const) {
@@ -169,7 +205,41 @@ test("worker targets retain their required FFmpeg and ffprobe executables", () =
     assert.match(targets.get(name) ?? "", /! command -v ffmpeg/);
   }
   assert.match(targets.get("worker-render") ?? "", /apt-get install -y --no-install-recommends ffmpeg/);
+  assert.match(targets.get("worker-render-consolidated") ?? "", /apt-get install -y --no-install-recommends ffmpeg/);
+  assert.match(targets.get("worker-render-consolidated") ?? "", /ffmpeg -version/);
+  assert.match(targets.get("worker-render-consolidated") ?? "", /ffprobe -version/);
+  assert.match(targets.get("worker-render-consolidated") ?? "", /USER node\s+RUN ffmpeg -version >\/dev\/null && ffprobe -version >\/dev\/null/);
   for (const name of ["worker-media-cleanup", "worker-media-import", "worker-instagram-publishing"]) {
     assert.doesNotMatch(targets.get(name) ?? "", /apt-get install[^\n]*ffmpeg/);
+  }
+});
+
+test("Render media verification has an isolated Docker image with only ffprobe and locked runtime dependencies", () => {
+  assert.match(renderWorkflowDockerfile, /AS render-workflow-media-verification/);
+  assert.match(renderWorkflowDockerfile, /CMD \["node", "--import", "tsx", "scripts\/render-media-verification-workflow\.ts"\]/);
+  assert.match(renderWorkflowDockerfile, /COPY docker\/render-workflow-runtime\/package\.json docker\/render-workflow-runtime\/package-lock\.json \.\//);
+  assert.match(renderWorkflowDockerfile, /npm ci --omit=dev --omit=peer --ignore-scripts/);
+  assert.match(renderWorkflowDockerfile, /apt-get install -y --no-install-recommends ffmpeg/);
+  assert.match(renderWorkflowDockerfile, /command -v ffprobe/);
+  assert.match(renderWorkflowDockerfile, /rm \/usr\/bin\/ffmpeg/);
+  assert.match(renderWorkflowDockerfile, /! command -v ffmpeg/);
+  assert.match(renderWorkflowDockerfile, /USER node\s+RUN ffprobe -version >\/dev\/null/);
+  assert.doesNotMatch(renderWorkflowDockerfile, /CLIPFORGE_MEDIA_VERIFICATION_WORKFLOW_ENABLED\s*=/);
+  assert.match(renderWorkflowDockerfile, /CLIPFORGE_DEPLOYMENT_ENV=production/);
+  assert.ok(renderWorkflowPackage.dependencies["@renderinc/sdk"]);
+  assert.deepEqual(renderWorkflowLock.packages[""]?.dependencies, renderWorkflowPackage.dependencies);
+  for (const [name, version] of Object.entries(renderWorkflowPackage.dependencies)) {
+    const lockedVersion = renderWorkflowLock.packages[`node_modules/${name}`]?.version;
+    assert.ok(lockedVersion, `${name} must be present in the workflow runtime lock`);
+    if (version.startsWith("^")) {
+      const [minimumMajor, minimumMinor] = version.slice(1).split(".").map(Number);
+      const [lockedMajor, lockedMinor] = lockedVersion.split(".").map(Number);
+      assert.ok(lockedMajor === minimumMajor && lockedMinor! >= minimumMinor!, `${name} lock must satisfy ${version}`);
+    } else {
+      assert.equal(lockedVersion, version, `${name} must match the workflow runtime lock`);
+    }
+  }
+  for (const entry of Object.values(renderWorkflowLock.packages)) {
+    if (entry.resolved) assert.equal(new URL(entry.resolved).hostname, "registry.npmjs.org");
   }
 });

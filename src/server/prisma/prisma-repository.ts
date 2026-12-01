@@ -1590,39 +1590,110 @@ export class PrismaRepository implements Repository {
   async claimNextMediaVerificationJob(claim: MediaVerificationClaim): Promise<MediaVerificationJobRecord | null> {
     if (!claim.workerId || !Number.isFinite(claim.leaseSeconds) || claim.leaseSeconds <= 0) return null;
     return this.db.$transaction(async (tx) => {
-      const exhausted = await tx.processingJob.findMany({ where: { kind: "media_verification", status: "running", attempts: { gte: 6 }, lockExpiresAt: { lte: claim.now }, ...(claim.jobId ? { id: claim.jobId } : {}) }, take: 50 });
-      for (const row of exhausted) await tx.processingJob.updateMany({ where: { id: row["id"], status: "running", lockToken: row["lockToken"], lockExpiresAt: { lte: claim.now } }, data: { status: "failed", finishedAt: claim.now, lockedBy: null, lockToken: null, lockExpiresAt: null, errorMessage: "Verification worker stopped before completing." , payload: { stage: "storage_verifying", outcome: "failed", errorCode: "worker_interrupted", retryable: false, updatedAt: claim.now.toISOString(), completedStages: [] } } });
-      const candidates = await tx.processingJob.findMany({ where: { kind: "media_verification", attempts: { lt: 6 }, OR: [{ status: "queued", OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: claim.now } }] }, { status: "running", lockExpiresAt: { lte: claim.now } }], ...(claim.jobId ? { id: claim.jobId } : {}) }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 50 });
+      // Use PostgreSQL's wall clock for both expiry decisions and new lease timestamps.
+      // A transaction timestamp (now()) or a worker-supplied Date can be stale while a
+      // transaction waits for a row lock, so clock_timestamp() is intentional here.
+      await tx.$queryRaw`
+        UPDATE "ProcessingJob"
+        SET "status" = 'failed', "finishedAt" = clock_timestamp(), "lockedBy" = NULL,
+            "lockToken" = NULL, "lockExpiresAt" = NULL,
+            "errorMessage" = 'Verification worker stopped before completing.',
+            "payload" = jsonb_build_object(
+              'stage', 'storage_verifying', 'outcome', 'failed', 'errorCode', 'worker_interrupted',
+              'retryable', false, 'updatedAt', to_jsonb(clock_timestamp()), 'completedStages', jsonb_build_array()
+            )
+        WHERE "kind" = 'media_verification' AND "status" = 'running' AND "attempts" >= 6
+          AND "lockExpiresAt" <= clock_timestamp()
+          AND (${claim.jobId ?? null}::text IS NULL OR "id" = ${claim.jobId ?? null})
+      `;
+      const candidates = await tx.$queryRaw`
+        SELECT * FROM "ProcessingJob"
+        WHERE "kind" = 'media_verification' AND "attempts" < 6
+          AND (("status" = 'queued' AND ("lockExpiresAt" IS NULL OR "lockExpiresAt" <= clock_timestamp()))
+            OR ("status" = 'running' AND "lockExpiresAt" <= clock_timestamp()))
+          AND (${claim.jobId ?? null}::text IS NULL OR "id" = ${claim.jobId ?? null})
+        ORDER BY "createdAt" ASC, "id" ASC LIMIT 50
+      ` as Array<Record<string, unknown>>;
       for (const row of candidates) {
         const old = mediaVerificationJobFromRow(row); const lockToken = randomUUID();
-        const updated = await tx.processingJob.updateMany({ where: { id: old.id, ownerId: old.ownerId, kind: "media_verification", status: old.status, lockToken: old.lockToken, ...(old.status === "running" ? { lockExpiresAt: { lte: claim.now } } : {}), attempts: old.attempts }, data: { status: "running", lockedBy: claim.workerId, lockToken, lockExpiresAt: new Date(claim.now.getTime() + claim.leaseSeconds * 1000), attempts: { increment: 1 } } });
-        if (updated.count !== 1) continue;
-        const claimed = await tx.processingJob.findFirst({ where: { id: old.id, ownerId: old.ownerId, status: "running", lockToken } });
-        if (claimed) return mediaVerificationJobFromRow(claimed);
+        const claimed = await tx.$queryRaw`
+          UPDATE "ProcessingJob"
+          SET "status" = 'running', "lockedBy" = ${claim.workerId}, "lockToken" = ${lockToken},
+              "lockExpiresAt" = clock_timestamp() + make_interval(secs => ${claim.leaseSeconds}::double precision),
+              "attempts" = "attempts" + 1
+          WHERE "id" = ${old.id} AND "ownerId" = ${old.ownerId} AND "kind" = 'media_verification'
+            AND "status" = ${old.status} AND "attempts" = ${old.attempts}
+            AND "lockToken" IS NOT DISTINCT FROM ${old.lockToken}
+            AND (("status" = 'queued' AND ("lockExpiresAt" IS NULL OR "lockExpiresAt" <= clock_timestamp()))
+              OR ("status" = 'running' AND "lockExpiresAt" <= clock_timestamp()))
+          RETURNING *
+        ` as Array<Record<string, unknown>>;
+        if (claimed[0]) return mediaVerificationJobFromRow(claimed[0]);
       }
       return null;
     });
   }
   async updateMediaVerificationJob(input: { id: string; ownerId: string; lockToken: string; now: Date; leaseSeconds: number; payload: unknown }): Promise<boolean> {
     if (!Number.isFinite(input.leaseSeconds) || input.leaseSeconds <= 0) return false;
-    const result = await this.db.processingJob.updateMany({ where: { id: input.id, ownerId: input.ownerId, kind: "media_verification", status: "running", lockToken: input.lockToken }, data: { payload: input.payload, lockExpiresAt: new Date(input.now.getTime() + input.leaseSeconds * 1000) } });
-    return result.count === 1;
+    const rows = await this.db.$queryRaw`
+      UPDATE "ProcessingJob"
+      SET "payload" = ${JSON.stringify(input.payload ?? null)}::jsonb,
+          "lockExpiresAt" = clock_timestamp() + (${input.leaseSeconds} * interval '1 second')
+      WHERE "id" = ${input.id} AND "ownerId" = ${input.ownerId}
+        AND "kind" = 'media_verification' AND "status" = 'running'
+        AND "lockToken" = ${input.lockToken} AND "lockExpiresAt" > clock_timestamp()
+      RETURNING "id"
+    ` as Array<Record<string, unknown>>;
+    return rows.length === 1;
   }
   async completeMediaVerificationJob(input: { id: string; ownerId: string; lockToken: string; finishedAt: Date; payload: unknown; width: number; height: number; durationMs: number | null }): Promise<boolean> {
-    return this.db.$transaction(async (tx) => {
-      const job = await tx.processingJob.findFirst({ where: { id: input.id, ownerId: input.ownerId, kind: "media_verification", status: "running", lockToken: input.lockToken } });
-      if (!job) return false;
-      const media = await tx.mediaAsset.findFirst({ where: { id: job["mediaAssetId"], ownerId: input.ownerId, status: "active" }, select: { id: true } });
-      if (!media) return false;
-      const updated = await tx.processingJob.updateMany({ where: { id: input.id, ownerId: input.ownerId, kind: "media_verification", status: "running", lockToken: input.lockToken }, data: { status: "succeeded", progressPercent: 100, finishedAt: input.finishedAt, payload: input.payload, errorMessage: null, lockToken: null, lockedBy: null, lockExpiresAt: null } });
-      if (updated.count !== 1) return false;
-      await tx.mediaAsset.update({ where: { id: job["mediaAssetId"] }, data: { metadataValidated: true, width: input.width, height: input.height, durationMs: input.durationMs } });
-      return true;
-    });
+    const leaseLost = Symbol("media verification lease lost during completion");
+    try {
+      return await this.db.$transaction(async (tx) => {
+        const updated = await tx.$queryRaw`
+          UPDATE "ProcessingJob"
+          SET "status" = 'succeeded', "progressPercent" = 100, "finishedAt" = clock_timestamp(),
+              "payload" = ${JSON.stringify(input.payload ?? null)}::jsonb, "errorMessage" = NULL,
+              "lockToken" = NULL, "lockedBy" = NULL, "lockExpiresAt" = NULL
+          WHERE "id" = ${input.id} AND "ownerId" = ${input.ownerId}
+            AND "kind" = 'media_verification' AND "status" = 'running'
+            AND "lockToken" = ${input.lockToken} AND "lockExpiresAt" > clock_timestamp()
+          RETURNING "mediaAssetId"
+        ` as Array<Record<string, unknown>>;
+        if (updated.length !== 1 || typeof updated[0]?.["mediaAssetId"] !== "string") return false;
+        const media = await tx.mediaAsset.updateMany({ where: { id: updated[0]["mediaAssetId"], ownerId: input.ownerId, status: "active" }, data: { metadataValidated: true, width: input.width, height: input.height, durationMs: input.durationMs } });
+        if (media.count !== 1) throw leaseLost;
+        return true;
+      });
+    } catch (error) {
+      if (error === leaseLost) return false;
+      throw error;
+    }
   }
   async failMediaVerificationJob(input: { id: string; ownerId: string; lockToken: string; now: Date; payload: unknown; errorMessage: string; retryAt?: Date }): Promise<boolean> {
-    const result = await this.db.processingJob.updateMany({ where: { id: input.id, ownerId: input.ownerId, kind: "media_verification", status: "running", lockToken: input.lockToken }, data: { status: input.retryAt ? "queued" : "failed", progressPercent: 0, finishedAt: input.retryAt ? null : input.now, lockExpiresAt: input.retryAt ?? null, payload: input.payload, errorMessage: input.errorMessage.slice(0, 200), lockToken: null, lockedBy: null } });
-    return result.count === 1;
+    const payload = JSON.stringify(input.payload ?? null);
+    const rows = input.retryAt
+      ? await this.db.$queryRaw`
+          UPDATE "ProcessingJob"
+          SET "status" = 'queued', "progressPercent" = 0, "finishedAt" = NULL,
+              "lockExpiresAt" = ${input.retryAt}, "payload" = ${payload}::jsonb,
+              "errorMessage" = ${input.errorMessage.slice(0, 200)}, "lockToken" = NULL, "lockedBy" = NULL
+          WHERE "id" = ${input.id} AND "ownerId" = ${input.ownerId}
+            AND "kind" = 'media_verification' AND "status" = 'running'
+            AND "lockToken" = ${input.lockToken} AND "lockExpiresAt" > clock_timestamp()
+          RETURNING "id"
+        ` as Array<Record<string, unknown>>
+      : await this.db.$queryRaw`
+          UPDATE "ProcessingJob"
+          SET "status" = 'failed', "progressPercent" = 0, "finishedAt" = clock_timestamp(),
+              "lockExpiresAt" = NULL, "payload" = ${payload}::jsonb,
+              "errorMessage" = ${input.errorMessage.slice(0, 200)}, "lockToken" = NULL, "lockedBy" = NULL
+          WHERE "id" = ${input.id} AND "ownerId" = ${input.ownerId}
+            AND "kind" = 'media_verification' AND "status" = 'running'
+            AND "lockToken" = ${input.lockToken} AND "lockExpiresAt" > clock_timestamp()
+          RETURNING "id"
+        ` as Array<Record<string, unknown>>;
+    return rows.length === 1;
   }
   async getMediaStorageInfo(mediaId: string): Promise<{ storageKey: string; thumbnailKey: string | null; mimeType: string | null } | null> {
     const row = await this.db.mediaAsset.findUnique({ where: { id: mediaId } });

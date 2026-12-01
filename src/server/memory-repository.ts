@@ -1274,24 +1274,26 @@ export class MemoryRepository implements Repository {
     const claimed = { ...job, status: "running" as const, lockedBy: claim.workerId, lockToken: randomUUID(), lockExpiresAt: new Date(claim.now.getTime() + claim.leaseSeconds * 1000), attempts: job.attempts + 1 };
     this.mediaVerificationJobs.set(job.id, claimed); return clone(claimed);
   }
-  private updateClaimedMediaVerification(input: { id: string; ownerId: string; lockToken: string }, change: Partial<MediaVerificationJobRecord>): boolean {
+  private updateClaimedMediaVerification(input: { id: string; ownerId: string; lockToken: string; now: Date }, change: Partial<MediaVerificationJobRecord>): boolean {
+    // The memory repository uses the supplied deterministic clock for tests. It cannot
+    // reproduce PostgreSQL clock_timestamp() or model skew between separate hosts.
     const job = this.mediaVerificationJobs.get(input.id);
-    if (!job || job.ownerId !== input.ownerId || job.status !== "running" || !input.lockToken || job.lockToken !== input.lockToken) return false;
+    if (!job || job.ownerId !== input.ownerId || job.status !== "running" || !input.lockToken || job.lockToken !== input.lockToken || !job.lockExpiresAt || job.lockExpiresAt <= input.now) return false;
     this.mediaVerificationJobs.set(job.id, { ...job, ...clone(change) }); return true;
   }
   async updateMediaVerificationJob(input: { id: string; ownerId: string; lockToken: string; now: Date; leaseSeconds: number; payload: unknown }): Promise<boolean> {
     await tick(); if (!Number.isFinite(input.leaseSeconds) || input.leaseSeconds <= 0) return false;
-    return this.updateClaimedMediaVerification(input, { payload: clone(input.payload), lockExpiresAt: new Date(input.now.getTime() + input.leaseSeconds * 1000) });
+    return this.updateClaimedMediaVerification({ ...input, now: input.now }, { payload: clone(input.payload), lockExpiresAt: new Date(input.now.getTime() + input.leaseSeconds * 1000) });
   }
   async completeMediaVerificationJob(input: { id: string; ownerId: string; lockToken: string; finishedAt: Date; payload: unknown; width: number; height: number; durationMs: number | null }): Promise<boolean> {
     await tick(); const job = this.mediaVerificationJobs.get(input.id); const media = job ? this.media.get(job.mediaAssetId) : null;
-    if (!job || !media || media.ownerId !== input.ownerId || media.status !== "active" || !this.updateClaimedMediaVerification(input, { status: "succeeded", progressPercent: 100, finishedAt: input.finishedAt, payload: clone(input.payload), errorMessage: null, lockToken: null, lockedBy: null, lockExpiresAt: null })) return false;
+    if (!job || !media || media.ownerId !== input.ownerId || media.status !== "active" || !this.updateClaimedMediaVerification({ ...input, now: input.finishedAt }, { status: "succeeded", progressPercent: 100, finishedAt: input.finishedAt, payload: clone(input.payload), errorMessage: null, lockToken: null, lockedBy: null, lockExpiresAt: null })) return false;
     this.media.set(media.id, { ...media, validation: "verified", width: input.width, height: input.height, durationMs: input.durationMs }); return true;
   }
   async failMediaVerificationJob(input: { id: string; ownerId: string; lockToken: string; now: Date; payload: unknown; errorMessage: string; retryAt?: Date }): Promise<boolean> {
     await tick();
     const result = { status: input.retryAt ? "queued" as const : "failed" as const, progressPercent: 0, finishedAt: input.retryAt ? null : input.now, lockExpiresAt: input.retryAt ?? null, payload: clone(input.payload), errorMessage: input.errorMessage.slice(0, 200), lockToken: null, lockedBy: null };
-    return this.updateClaimedMediaVerification(input, result);
+    return this.updateClaimedMediaVerification({ ...input, now: input.now }, result);
   }
   async createOrGetEditedMediaReplacement(input: EditedReplacementRequest) {
     const key = `edited-replacement:${input.ownerId}:${input.sourceMediaAssetId}:${input.sourceDerivativeId}`;

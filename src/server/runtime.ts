@@ -32,6 +32,7 @@ import { LocalDiskMediaStorage, UnavailableDiskStorage } from "./storage/local-d
 import { detectProbe, detectThumbnailMaker } from "./storage/media-inspection.ts";
 import { MemoryMediaStorage } from "./storage/memory-storage.ts";
 import { S3Client } from "@aws-sdk/client-s3";
+import { fromTokenFile } from "@aws-sdk/credential-provider-web-identity";
 import { S3MediaStorage } from "./storage/s3-storage.ts";
 import { readMediaStorageConfiguration } from "./storage/storage-config.ts";
 import { createPrismaClient } from "./prisma/create-client.ts";
@@ -350,8 +351,35 @@ async function openConfiguredDatabaseMedia(env: Environment): Promise<MediaServi
     try { return { storage: await LocalDiskMediaStorage.create(path.resolve(/*turbopackIgnore: true*/ config.directory)), destination: localDiskDestination(), probe, thumbnail, maxUploadBytes }; }
     catch { return { storage: new UnavailableDiskStorage(), destination: localDiskDestination(), probe, thumbnail, maxUploadBytes, unavailable: "The explicitly selected private test media folder is unavailable." }; }
   }
-  const client = new S3Client({ region: config.region, ...(config.credentials ? { credentials: config.credentials } : {}) });
+  const credentials = env["CLIPFORGE_AWS_CREDENTIAL_MODE"] === "render_oidc"
+    ? createRenderOidcCredentialProvider(env)
+    : config.credentials;
+  const client = new S3Client({ region: config.region, ...(credentials ? { credentials } : {}) });
   return { storage: new S3MediaStorage(client, config.bucket), destination: { provider: "s3", providerLabel: "AWS S3", environment: config.environment, bucket: config.bucket, region: config.region, privacy: "Private" }, probe, thumbnail, maxUploadBytes };
+}
+
+/** Read Render's rotating OIDC token and refresh STS credentials before expiration. */
+function createRenderOidcCredentialProvider(env: Environment) {
+  const roleArn = env["AWS_ROLE_ARN"]?.trim();
+  const expectedRoleArn = env["CLIPFORGE_EXPECTED_AWS_ROLE_ARN"]?.trim();
+  const webIdentityTokenFile = env["AWS_WEB_IDENTITY_TOKEN_FILE"]?.trim();
+  if (env["CLIPFORGE_DEPLOYMENT_ENV"] !== "staging" || !roleArn || roleArn !== expectedRoleArn || !webIdentityTokenFile ||
+      env["AWS_ACCESS_KEY_ID"] || env["AWS_SECRET_ACCESS_KEY"] || env["AWS_SESSION_TOKEN"] || env["AWS_PROFILE"] ||
+      env["AWS_SHARED_CREDENTIALS_FILE"] || env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] || env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"]) {
+    throw new Error("Refreshable staging AWS credentials are not configured.");
+  }
+  const tokenFileProvider = fromTokenFile({ roleArn, webIdentityTokenFile });
+  type Credentials = Awaited<ReturnType<typeof tokenFileProvider>>;
+  let cached: Credentials | undefined;
+  let refreshing: Promise<Credentials> | undefined;
+  return async (): Promise<Credentials> => {
+    if (cached?.expiration && cached.expiration.getTime() > Date.now() + 5 * 60_000) return cached;
+    refreshing ??= tokenFileProvider().then((credentials) => {
+      cached = credentials;
+      return credentials;
+    }).finally(() => { refreshing = undefined; });
+    return refreshing;
+  };
 }
 
 const localDiskDestination = (): MediaStorageDestination => ({ provider: "local-disk", providerLabel: "Local disk", environment: "development", locationLabel: "Private application storage", privacy: "Private" });
